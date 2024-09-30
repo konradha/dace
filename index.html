@@ -16,17 +16,19 @@ async function main() {
           `
       import dace
       print(dace.__version__)
+      # below example taken from samples/simple/axpy.py
+
+      # Define a symbol so that the vectors could have arbitrary sizes and compile the code once
+      # (this step is not necessary for arrays with known sizes)
       N = dace.symbol('N')
-      @dace.program(auto_optimize=True)
-      def testfun2(L:dace.float64[N, N], index:dace.uint64, active_size:dace.uint64):
-          index_ = int(index)
-          active_size_ = int(active_size)
-          for i in range(index, active_size_ - 1):
-              L[i + 1][i] = 1.0
       
-              for j in range(i, active_size_ - 1):
-                  L[j + 1][i] = 2.0
-      testfun2.to_sdfg()
+      
+      # Define the data-centric program with type hints
+      # (without this step, Just-In-Time compilation is triggered every call)
+      @dace.program
+      def axpy(a: dace.float64, x: dace.float64[N], y: dace.float64[N]):
+          return a * x + y
+      axpy.to_sdfg()
   `));
 };
 main();
