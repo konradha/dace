@@ -165,6 +165,15 @@ ONNX_DTYPES_TO_DACE_TYPE_CLASS = {
     "complex128": dt.complex128,
 }
 
+# Only expose schema strings for types supported by the installed ONNX version.
+# The two non-FNUZ FP8 formats were introduced in ONNX 1.14.
+if hasattr(onnx.TensorProto.DataType, "BFLOAT16"):
+    ONNX_DTYPES_TO_DACE_TYPE_CLASS["bfloat16"] = dt.bfloat16
+if hasattr(onnx.TensorProto.DataType, "FLOAT8E4M3FN"):
+    ONNX_DTYPES_TO_DACE_TYPE_CLASS["float8e4m3fn"] = dt.float8_e4m3fn
+if hasattr(onnx.TensorProto.DataType, "FLOAT8E5M2"):
+    ONNX_DTYPES_TO_DACE_TYPE_CLASS["float8e5m2"] = dt.float8_e5m2
+
 
 @functools.cache
 def typeclass_to_onnx_tensor_type_map() -> dict[typeclass, int]:
@@ -177,20 +186,14 @@ def typeclass_to_onnx_tensor_type_int(dtype: typeclass) -> int:
 
 @functools.cache
 def onnx_tensor_type_to_typeclass_map() -> dict[int, typeclass]:
-    return {
-        v: ONNX_DTYPES_TO_DACE_TYPE_CLASS[k.lower()]
-        for k, v in onnx.TensorProto.DataType.items()
-        if k.lower() in ONNX_DTYPES_TO_DACE_TYPE_CLASS
-    }
+    return {enum_id: dtype for dtype, enum_id in typeclass_to_onnx_tensor_type_map().items()}
 
 
 def onnx_tensor_type_to_typeclass(elem_type: int) -> typeclass:
     inv_map = onnx_tensor_type_to_typeclass_map()
 
     if elem_type not in inv_map:
-        raise ValueError(
-            f"Got unsupported ONNX tensor type: { ({v: k for k, v in onnx.TensorProto.DataType.items()}[elem_type]) }"
-        )
+        raise ValueError(f"Got unsupported ONNX tensor type: {onnx.TensorProto.DataType.Name(elem_type)}")
 
     return inv_map[elem_type]
 
