@@ -189,6 +189,10 @@ class ReloadableDLL:
         raise RuntimeError(f"Can not copy ReloadableDLL({self._library_filename})")
 
 
+class _NativeError(RuntimeError):
+    """A host tasklet failed, but the compiled library and its state are still valid."""
+
+
 class CompiledSDFG:
     """
     A compiled SDFG object that can be called through Python.
@@ -242,6 +246,19 @@ class CompiledSDFG:
         self._exit = lib.get_symbol(f"__dace_exit_{sdfg.name}")
         self._exit.restype = ctypes.c_int
         self._cfunc = lib.get_symbol(f"__program_{sdfg.name}")
+        native_error = self.get_exported_function("__dace_native_error", restype=ctypes.c_char_p)
+        if native_error is not None:
+            # Check every invocation, including repetitions made by profiling hooks. Libraries
+            # without an opted-in environment keep their normal ctypes call path.
+            def check_native_error(result: None, func: Callable[..., None], args: tuple[Any, ...]) -> None:
+                """Report the exception recorded by this invocation's state handle."""
+                message = native_error(args[0])
+                if message is not None:
+                    raise _NativeError(message.decode(errors="surrogateescape"))
+
+            self._cfunc.restype = None
+            self._cfunc.errcheck = check_native_error
+
         # Present exactly when a GPU target emitted its init/exit pair, which is a sharper test than
         # the ``has_gpu_code`` heuristic below.
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
@@ -623,6 +640,9 @@ with open(r"{temp_path}", "wb") as f:
                         f'An error was detected when calling "{self._sdfg.name}": {self._get_error_text(lasterror)}'
                     )
             return
+        except _NativeError:
+            # The next call can reuse the initialized state and will reset the error.
+            raise
         except (RuntimeError, TypeError, UnboundLocalError, KeyError, cgx.DuplicateDLLError, ReferenceError):
             self._lib.unload()
             self._initialized = False

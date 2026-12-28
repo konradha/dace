@@ -197,6 +197,11 @@ class DaCeCodeGenerator:
             else:
                 callsite_stream.write(f"constexpr {csttype.dtype.ctype} {cstname} = {sym2cpp(cstval)};\n", sdfg)
 
+    @property
+    def _catch_exceptions(self) -> bool:
+        """Whether a library environment requests exception reporting for host tasklets."""
+        return any(getattr(env, "catch_exceptions", False) for env in self.environments)
+
     def generate_fileheader(self, sdfg: SDFG, global_stream: CodeIOStream, backend: str = "frame"):
         """Generate a header in every output file that includes custom types
         and constants.
@@ -219,6 +224,8 @@ class DaCeCodeGenerator:
                 global_stream.write("\n".join('#include "' + h + '"' for h in headers[backend]), sdfg)
 
         # Environment-based includes
+        if self._catch_exceptions:
+            global_stream.write("#include <exception>\n#include <string>", sdfg)
         for env in self.environments:
             if len(env.headers) > 0:
                 if not isinstance(env.headers, dict):
@@ -296,6 +303,8 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
         # Write header required by environments
         for env in self.environments:
             self.statestruct.extend(env.state_fields)
+        if self._catch_exceptions:
+            self.statestruct.extend(["std::string __dace_error_message;", "bool __dace_has_error;"])
 
         # Instrumentation preamble
         # NOTE: Some instrumentation providers (e.g. GPU_TX_MARKERS) never write to
@@ -357,11 +366,31 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
             )
             gpu_drain_call = "    __dace_gpu_drain_error(__state);\n"
 
+        program_call = f"__program_{fname}_internal(__state{paramnames_comma});"
+        if self._catch_exceptions:
+            # Keep the exported void ABI. The message belongs to this state and remains valid
+            # after the exception is destroyed. Even an empty what() must report a failure.
+            callsite_stream.write(
+                f"""
+DACE_EXPORTED const char *__dace_native_error({mangle_dace_state_struct_name(fname)} *__state)
+{{
+    return __state->__dace_has_error ? __state->__dace_error_message.c_str() : nullptr;
+}}""",
+                sdfg,
+            )
+            program_call = f"""__state->__dace_has_error = false;
+    try {{
+        {program_call}
+    }} catch (const std::exception &error) {{
+        __state->__dace_error_message = error.what();
+        __state->__dace_has_error = true;
+    }}"""
+
         callsite_stream.write(
             f"""
 {gpu_drain_decl}DACE_EXPORTED void __program_{fname}({mangle_dace_state_struct_name(fname)} *__state{params_comma})
 {{
-{gpu_drain_call}    __program_{fname}_internal(__state{paramnames_comma});
+{gpu_drain_call}    {program_call}
 }}""",
             sdfg,
         )

@@ -10,8 +10,10 @@ from dace.codegen.common import sym2cpp
 from dace.config import Config
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.common import StringLiteral
-from dace.libraries.blas import blas_helpers
+from dace.libraries.blas import blas_helpers, environments
 from dace.libraries.blas.block_formats import FORMATS, code_expr, cpp_table, decode_table, scale_table, widening_table
+from dace.libraries.blas.block_scaled_layout import tiled_shape
+from dace.libraries.blas.nodes.block_scaled_blaslt import blaslt_sdfg, device_operands
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
@@ -42,7 +44,7 @@ class ExpandBlockScaledMatMulPure(ExpandTransformation):
     @staticmethod
     def expansion(node: BlockScaledMatMul, parent_state: SDFGState, parent_sdfg: SDFG, **kwargs: Any) -> SDFG:
         """Expand ``node`` into a map over the output with no reduction transient."""
-        node.validate(parent_sdfg, parent_state)
+        node.validate(parent_sdfg, parent_state, implementation="pure")
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         fmt = FORMATS[node.preset]
         output = sdfg.arrays["_c"]
@@ -103,37 +105,48 @@ def widen_sdfg(node: BlockScaledMatMul, state: SDFGState, sdfg: SDFG, implementa
     :param implementation: Explicit inner backend for vendor routing. Standalone widening uses the BLAS default.
     :return: A graph with two widening maps followed by a block-scaled FP8 product.
     """
-    node.validate(sdfg, state)
+    node.validate(sdfg, state, implementation=implementation or "widen")
     fmt = FORMATS[node.preset]
     if fmt.bits == 8 or fmt.scale != FORMATS["mxfp8_e4m3"].scale:
         raise ValueError(f"{node.label}: widen requires MXFP4 or MXFP6, got {node.preset}")
 
     nested = blas_helpers.connector_sdfg(node, state, sdfg)
     convert = nested.add_state("widen")
+    product = nested.add_state_after(convert, "product")
+    gpu = (
+        implementation in ("cuBLASLt", "cuBLAS")
+        or node.schedule == dtypes.ScheduleType.GPU_Device
+        or any(nested.arrays[c].storage == dtypes.StorageType.GPU_Global for c in node.matrix_connectors)
+    )
+    names = device_operands(nested, convert, product) if gpu else {name: name for name in nested.arrays}
+    schedule = dtypes.ScheduleType.GPU_Device if gpu else dtypes.ScheduleType.Default
     table = cpp_table("__widen", widening_table(node.preset))
     code = code_expr(node.preset, "__byte", "__k", node.fp4_low_nibble_first)
     for name in ("_a", "_b"):
-        source = nested.arrays[name]
+        source = nested.arrays[names[name]]
         rows, width = source.shape
         k = width * fmt.packing
         nested.add_transient(name + "_wide", [rows, k], dtypes.uint8, storage=source.storage)
         convert.add_mapped_tasklet(
             "widen" + name,
             {"__r": f"0:{rows}", "__k": f"0:{k}"},
-            {"__byte": Memlet(f"{name}[__r, __k // {fmt.packing}]")},
+            {"__byte": Memlet(f"{names[name]}[__r, __k // {fmt.packing}]")},
             f"{table}\n__out = __widen[{code}];",
             {"__out": Memlet(f"{name}_wide[__r, __k]")},
+            schedule=schedule,
             language=dtypes.Language.CPP,
             external_edges=True,
         )
+        names[name] = name + "_wide"
 
-    product = nested.add_state_after(convert, "product")
     inner = BlockScaledMatMul(
         "widened_product",
         "mxfp8_e4m3",
         alpha=node.alpha,
         scale_layout=node.scale_layout,
         workspace_bytes=node.workspace_bytes,
+        schedule=schedule,
+        location=node.location,
     )
     if implementation is None:
         # A library-wide widening request must terminate at the FP8 product.
@@ -145,9 +158,9 @@ def widen_sdfg(node: BlockScaledMatMul, state: SDFGState, sdfg: SDFG, implementa
     if "_alpha" in node.in_connectors:
         inner.add_in_connector("_alpha")
     for connector in inner.in_connectors:
-        name = connector + "_wide" if connector in ("_a", "_b") else connector
+        name = names[connector]
         product.add_edge(product.add_read(name), None, inner, connector, Memlet(name))
-    product.add_edge(inner, "_c", product.add_write("_c"), None, Memlet("_c"))
+    product.add_edge(inner, "_c", product.add_write(names["_c"]), None, Memlet(names["_c"]))
     return nested
 
 
@@ -161,6 +174,23 @@ class ExpandBlockScaledMatMulWiden(ExpandTransformation):
     def expansion(node: BlockScaledMatMul, parent_state: SDFGState, parent_sdfg: SDFG, **kwargs: Any) -> SDFG:
         """Expand ``node`` with the standalone widening route."""
         return widen_sdfg(node, parent_state, parent_sdfg)
+
+
+@library.expansion
+class ExpandBlockScaledMatMulCuBLASLt(ExpandTransformation):
+    """Use cuBLASLt directly or widen the elements exactly before an explicit cuBLASLt product."""
+
+    environments = [environments.cuBLASLt]
+
+    @staticmethod
+    def expansion(node: BlockScaledMatMul, parent_state: SDFGState, parent_sdfg: SDFG, **kwargs: Any) -> SDFG:
+        """Route MXFP6 and, unless native execution is requested, MXFP4 through E4M3."""
+        if FORMATS[node.preset].bits == 6 or (node.preset == "mxfp4" and not node.native_mxfp4):
+            return widen_sdfg(node, parent_state, parent_sdfg, "cuBLASLt")
+        node.validate(parent_sdfg, parent_state, implementation="cuBLASLt")
+        return blaslt_sdfg(
+            node, parent_state, parent_sdfg, environments.cuBLASLt, tile_plain=node.scale_layout == "plain"
+        )
 
 
 def _storage_name(state: SDFGState, access: nodes.AccessNode) -> str:
@@ -179,8 +209,14 @@ class BlockScaledMatMul(nodes.LibraryNode):
     packed FP4 rows use K/2 bytes. The two tensor factors of NVFP4 are combined in ``alpha``.
     """
 
-    implementations = {"pure": ExpandBlockScaledMatMulPure, "widen": ExpandBlockScaledMatMulWiden}
+    implementations = {
+        "pure": ExpandBlockScaledMatMulPure,
+        "widen": ExpandBlockScaledMatMulWiden,
+        "cuBLASLt": ExpandBlockScaledMatMulCuBLASLt,
+        "cuBLAS": ExpandBlockScaledMatMulCuBLASLt,
+    }
     default_implementation = None
+    bridges_storage = True
     matrix_connectors = ("_a", "_a_scale", "_b", "_b_scale", "_c")
 
     preset = properties.Property(dtype=str, choices=tuple(FORMATS), default="mxfp8_e4m3")
@@ -189,6 +225,9 @@ class BlockScaledMatMul(nodes.LibraryNode):
         dtype=bool, default=True, desc="Store even FP4 indices in the low nibble."
     )
     scale_layout = properties.Property(dtype=str, choices=("plain", "native"), default="plain")
+    native_mxfp4 = properties.Property(
+        dtype=bool, default=False, desc="Require native cuBLASLt MXFP4 instead of widening to E4M3."
+    )
     workspace_bytes = properties.Property(
         dtype=int, default=32 * 1024 * 1024, desc="Maximum backend workspace in bytes."
     )
@@ -201,6 +240,7 @@ class BlockScaledMatMul(nodes.LibraryNode):
         fp4_low_nibble_first: bool = True,
         scale_layout: str = "plain",
         workspace_bytes: int = 32 * 1024 * 1024,
+        native_mxfp4: bool = False,
         **kwargs: Any,
     ) -> None:
         """Create a block-scaled product with no accumulator input.
@@ -211,6 +251,7 @@ class BlockScaledMatMul(nodes.LibraryNode):
         :param fp4_low_nibble_first: Whether even FP4 elements use the low nibble.
         :param scale_layout: Plain scale matrices or backend-native storage.
         :param workspace_bytes: Upper bound on backend workspace.
+        :param native_mxfp4: Require native MXFP4 on CUDA compute capability 10.7.
         """
         super().__init__(name, inputs=["_a", "_a_scale", "_b", "_b_scale"], outputs=["_c"], **kwargs)
         self.preset = preset
@@ -218,16 +259,28 @@ class BlockScaledMatMul(nodes.LibraryNode):
         self.fp4_low_nibble_first = fp4_low_nibble_first
         self.scale_layout = scale_layout
         self.workspace_bytes = workspace_bytes
+        self.native_mxfp4 = native_mxfp4
 
-    def validate(self, sdfg: SDFG, state: SDFGState) -> None:
+    def validate(self, sdfg: SDFG, state: SDFGState, *, implementation: str | None = None) -> None:
         """Check storage, shapes and disjointness on the actual connector subsets.
 
+        :param implementation: The selected expansion, which can differ from the node's stored choice.
         :raises ValueError: If dense row-major layout, compatible extents or a disjoint output cannot be established.
         """
         if self.workspace_bytes < 0:
             raise ValueError(f"{self.label}: workspace_bytes must be nonnegative")
-        if self.scale_layout != "plain":
-            raise ValueError(f"{self.label}: native scale layout requires a compatible backend; use plain scales")
+        if implementation is None:
+            implementation = (
+                self.implementation
+                or self.default_implementation
+                or library.get_library("blas").default_implementation
+                or Config.get("library", "blas", "default_implementation")
+            )
+        cuda = self.implementations.get(implementation) is ExpandBlockScaledMatMulCuBLASLt
+        if self.scale_layout == "native" and not cuda:
+            raise ValueError(f"{self.label}: native scale layout requires cuBLASLt; use plain scales")
+        if self.native_mxfp4 and (self.preset != "mxfp4" or not cuda):
+            raise ValueError(f"{self.label}: native_mxfp4 requires the mxfp4 preset and cuBLASLt")
 
         write = sdutil.out_edge_with_name(self, state, "_c")
         output = _storage_name(state, state.memlet_path(write)[-1].dst)
@@ -241,7 +294,10 @@ class BlockScaledMatMul(nodes.LibraryNode):
                 raise ValueError(f"{self.label}: _c overlaps or may overlap {edge.dst_conn} on {output}")
         if "_alpha" in self.in_connectors:
             alpha = sdutil.in_edge_with_name(self, state, "_alpha").data
-            dtype = sdfg.arrays[alpha.data].dtype
+            desc = sdfg.arrays[alpha.data]
+            if cuda and not dtypes.can_access(dtypes.ScheduleType.Default, desc.storage):
+                raise ValueError(f"{self.label}: cuBLASLt requires a host-accessible _alpha scalar")
+            dtype = desc.dtype
             real = dtype in dtypes.FLOAT_TYPES or dtype in dtypes.INTEGER_TYPES
             if alpha.subset.num_elements() != 1 or not real:
                 raise ValueError(f"{self.label}: _alpha must be a real scalar")
@@ -271,14 +327,16 @@ class BlockScaledMatMul(nodes.LibraryNode):
         if k % fmt.block_size != 0:
             raise ValueError(f"{self.label}: K ({k}) must be a multiple of the block size {fmt.block_size}")
         blocks = k // fmt.block_size
+        native = self.scale_layout == "native"
         for name, matrix, shape in (
             ("_b", b, (n, width)),
-            ("_a_scale", sa, (m, blocks)),
-            ("_b_scale", sb, (n, blocks)),
+            ("_a_scale", sa, tiled_shape(m, blocks) if native else (m, blocks)),
+            ("_b_scale", sb, tiled_shape(n, blocks) if native else (n, blocks)),
             ("_c", c, (m, n)),
         ):
             if any(not symbolic.equal(x, y) for x, y in zip(matrix.shape, shape)):
-                raise ValueError(f"{self.label}: {name} has shape {matrix.shape}, expected {shape}")
+                suffix = " for native scales" if native and name.endswith("_scale") else ""
+                raise ValueError(f"{self.label}: {name} has shape {matrix.shape}, expected {shape}{suffix}")
 
 
 @oprepo.replaces("dace.libraries.blas.block_scaled_matmul")
@@ -295,6 +353,8 @@ def block_scaled_matmul(
     preset: str | StringLiteral,
     alpha: str | symbolic.SymbolicType | float = 1,
     fp4_low_nibble_first: bool = True,
+    scale_layout: str | StringLiteral = "plain",
+    native_mxfp4: bool = False,
 ) -> list[str]:
     """Lower ``block_scaled_matmul(a, a_scale, b, b_scale, c, preset, alpha)`` inside a :func:`dace.program`.
 
@@ -302,8 +362,16 @@ def block_scaled_matmul(
     :param preset: Compile-time format shared by both inputs.
     :param alpha: A literal, symbolic factor or scalar data container.
     :param fp4_low_nibble_first: Whether even FP4 elements use the low nibble.
+    :param scale_layout: Plain or backend-native scales.
+    :param native_mxfp4: Require native MXFP4 instead of widening on CUDA.
     """
-    node = BlockScaledMatMul("block_scaled_matmul", str(preset), fp4_low_nibble_first=fp4_low_nibble_first)
+    node = BlockScaledMatMul(
+        "block_scaled_matmul",
+        str(preset),
+        fp4_low_nibble_first=fp4_low_nibble_first,
+        scale_layout=str(scale_layout),
+        native_mxfp4=native_mxfp4,
+    )
     state.add_node(node)
     node.alpha = blas_helpers.connect_scale(sdfg, state, node, "alpha", alpha)
     for name, connector in ((a, "_a"), (a_scale, "_a_scale"), (b, "_b"), (b_scale, "_b_scale")):
