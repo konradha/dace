@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 from dace import SDFG, Memlet, SDFGState, dtypes
 from dace.codegen.common import sym2cpp
-from dace.libraries.blas import blas_helpers
+from dace.libraries import hip_dialect
+from dace.libraries.blas import blas_helpers, environments
 from dace.libraries.blas.block_formats import FORMATS
 from dace.libraries.blas.block_scaled_layout import swap_nibbles, tile_scales
 
@@ -44,17 +45,18 @@ def device_operands(sdfg: SDFG, first: SDFGState, last: SDFGState) -> dict[str, 
     return names
 
 
-def blaslt_sdfg(node: BlockScaledMatMul, state: SDFGState, sdfg: SDFG, environment: type, *, tile_plain: bool) -> SDFG:
+def blaslt_sdfg(node: BlockScaledMatMul, state: SDFGState, sdfg: SDFG, environment: type) -> SDFG:
     """Build the native product after backend-specific routing and validation.
 
     :param node: A product whose element format the backend supports directly.
     :param state: State containing the node.
     :param sdfg: Parent graph.
-    :param environment: BLASLt environment providing the handle setup.
-    :param tile_plain: Whether the supplied scales need conversion to 128-by-4 tiles.
+    :param environment: BLASLt environment selected by the expansion, independent of the build machine.
     :return: A graph with explicit device copies, packing maps and a host BLASLt tasklet.
     """
     fmt = FORMATS[node.preset]
+    hip = environment is environments.hipBLASLt
+    tile_plain = not hip and node.scale_layout == "plain"
     repack = fmt.bits == 4 and not node.fp4_low_nibble_first
     nested = blas_helpers.connector_sdfg(node, state, sdfg)
     if tile_plain or repack:
@@ -83,14 +85,20 @@ def blaslt_sdfg(node: BlockScaledMatMul, state: SDFGState, sdfg: SDFG, environme
     }[fmt.element]
     output_type = "CUDA_R_16BF" if output.dtype == dtypes.bfloat16 else blas_helpers.dtype_to_cudadatatype(output.dtype)
     scale_mode = "VEC16_UE4M3" if fmt.block_size == 16 else "VEC32_UE8M0"
+    if hip and fmt.bits == 4:
+        # hipBLASLt declares the FP4 extension as an integer, not a hipDataType.
+        input_type = f"static_cast<hipDataType>({input_type})"
+    # Translate only generated names. User symbols in dimensions and alpha may themselves contain "cublas".
+    product = f"""__state->__dace_cublaslt.matmul("{node.preset}", {{m}}, {{n}}, {{k}},
+    __a, __a_scale, __b, __b_scale, __c, {input_type}, {output_type},
+    CUBLASLT_MATMUL_MATRIX_SCALE_{scale_mode}, __alpha_value, {node.workspace_bytes}, __dace_current_stream);"""
+    if hip:
+        product = hip_dialect.to_hip(product, hip_dialect.BLASLT)
     alpha = "__alpha" if "_alpha" in node.in_connectors else sym2cpp(node.alpha)
     code = (
         environment.handle_setup_code(node)
-        + f"""
-const float __alpha_value = static_cast<float>({alpha});
-__state->__dace_cublaslt.matmul("{node.preset}", {sym2cpp(m)}, {sym2cpp(n)}, {sym2cpp(k)},
-    __a, __a_scale, __b, __b_scale, __c, {input_type}, {output_type},
-    CUBLASLT_MATMUL_MATRIX_SCALE_{scale_mode}, __alpha_value, {node.workspace_bytes}, __dace_current_stream);"""
+        + f"\nconst float __alpha_value = static_cast<float>({alpha});\n"
+        + product.format(m=sym2cpp(m), n=sym2cpp(n), k=sym2cpp(k))
     )
 
     # Even a one-element matrix is a device pointer; only a wired alpha is passed by value.

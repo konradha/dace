@@ -37,6 +37,13 @@ BLAS = {
     **RUNTIME,
 }
 
+#: cuBLASLt to hipBLASLt. Match the FP4 extension before the general CUDA_R_ prefix.
+BLASLT = {
+    "CUDA_R_4F_E2M1": "HIP_R_4F_E2M1_EXT",
+    "CUBLASLT_": "HIPBLASLT_",
+    **BLAS,
+}
+
 #: cuFFT to hipFFT: a prefix swap, except the inverse direction.
 FFT = {
     "CUFFT_INVERSE": "HIPFFT_BACKWARD",

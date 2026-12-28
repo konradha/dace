@@ -103,4 +103,24 @@ the GPU. To reuse prepacked scales, set ``scale_layout='native'`` and supply eac
 matrix with R rounded up to 128 and the number of blocks per row rounded up to four. Store 128-by-4
 tiles consecutively in row-major
 tile order, with zeros for padding. Within each tile the byte offset for local row ``r`` and block ``j``
-is ``(r % 32) * 16 + (r // 32) * 4 + j``. This layout is not valid for ``pure``.
+is ``(r % 32) * 16 + (r // 32) * 4 + j``. This layout is not valid for ``pure`` or hipBLASLt.
+
+Block-scaled matrix multiplication on ROCm
+-------------------------------------------
+
+Select ``hipBLASLt`` (also ``hipBLAS`` or ``rocBLAS``) on a **gfx950** GPU such as MI350X or MI355X.
+MXFP8 uses OCP E4M3 or E5M2, not FNUZ. MXFP4 is always native; high-nibble-first inputs are repacked
+on the GPU. Both MXFP6 presets widen exactly to E4M3 on the GPU before calling hipBLASLt. NVFP4 is
+unsupported: its 16-element UE4M3 scales cannot be used as MX scales. There is no automatic fallback.
+
+M and N must be positive multiples of 16 and K a positive multiple of 128. Each individual input and
+output buffer must be smaller than 4 GiB. Keep ``alpha`` on the host. As on CUDA, host matrices are
+staged on the GPU. For both ``scale_layout='plain'`` and ``scale_layout='native'``, pass **contiguous
+[R, K/32] E8M0 codes in row order**. Do not pass CUDA tiles, even if the padded dimensions happen to
+match, or AMD pre-swizzled scales. Only single products without epilogues are supported.
+
+The required API includes ``HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0`` and ``HIP_R_4F_E2M1_EXT``
+(as in ROCm 7.2.4, hipBLASLt 1.2.2). Header support does not guarantee a kernel. Availability of
+plain-scale algorithms depends on the hipBLASLt build, rocRoller configuration
+(``HIPBLASLT_USE_ROCROLLER``), shape and types. A missing algorithm is an error. Device results,
+including the treatment of E8M0 code zero, NaNs and infinities, have not been verified on gfx950.

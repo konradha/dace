@@ -5,4 +5,5 @@ from .intel_mkl import *
 from .cublas import *
 from .cublaslt import *
 from .hipblas import *
+from .hipblaslt import *
 from .rocblas import *
