@@ -75,6 +75,7 @@ def cublas_type_metadata(dtype: dtypes.typeclass) -> tuple[str, str, str]:
 def dtype_to_cudadatatype(dtype: dtypes.typeclass) -> str:
     types = {
         dtypes.float16: "CUDA_R_16F",
+        dtypes.bfloat16: "CUDA_R_16BF",
         dtypes.float32: "CUDA_R_32F",
         dtypes.complex64: "CUDA_C_32F",
         dtypes.float64: "CUDA_R_64F",
@@ -83,7 +84,6 @@ def dtype_to_cudadatatype(dtype: dtypes.typeclass) -> str:
         dtypes.uint8: "CUDA_R_8U",
         dtypes.int32: "CUDA_R_32I",
         # dtypes.complex32: 'CUDA_C_16F',
-        # dtypes.bfloat16: 'CUDA_R_16BF',
         # dtypes.bcomplex32: 'CUDA_C_16BF',
         # dtypes.icomplex16: 'CUDA_C_8I',
         # dtypes.iucomplex16: 'CUDA_C_8U',

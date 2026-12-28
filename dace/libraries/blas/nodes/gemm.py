@@ -15,10 +15,12 @@ from dace.libraries.blas import environments
 from dace.libraries.blas.blas_helpers import (
     blas_prefix,
     check_access,
+    cublas_type_metadata,
     dtype_to_cudadatatype,
     matrix_view,
     packed_unit_extent,
     reject_overlapping_output,
+    same_memory,
     stepped_strides,
     to_blastype,
     to_cublas_computetype,
@@ -295,25 +297,40 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
             for desc in (adesc, bdesc, cdesc)
         )
 
-        dtype = adesc.dtype.base_type
-        func = cls.funcname(to_blastype(dtype.type))
-        if dtype == dace.float16:
-            cdtype = "__half"
-            factort = "Half"
-        elif dtype == dace.float32:
-            cdtype = "float"
-            factort = "Float"
-        elif dtype == dace.float64:
-            cdtype = "double"
-            factort = "Double"
-        elif dtype == dace.complex64:
-            cdtype = f"{cls.dtype_backend}Complex"
-            factort = "Complex64"
-        elif dtype == dace.complex128:
-            cdtype = f"{cls.dtype_backend}DoubleComplex"
-            factort = "Complex128"
+        types = (adesc.dtype.base_type, bdesc.dtype.base_type, cdesc.dtype.base_type)
+        if any(t in (dace.float8_e4m3fn, dace.float8_e5m2) for t in types):
+            raise TypeError("cuBLAS/hipBLAS Gemm does not support FP8 operands")
+
+        acctype = node.compute_type
+        if dace.bfloat16 in types:
+            # BF16 has no typed GEMM routine. GemmEx takes the scales in the compute type, not the storage type.
+            if (
+                adesc.dtype != dace.bfloat16
+                or bdesc.dtype != dace.bfloat16
+                or cdesc.dtype
+                not in (
+                    dace.bfloat16,
+                    dace.float32,
+                )
+            ):
+                raise TypeError("BF16 Gemm requires BF16 A and B and BF16 or FP32 C")
+            if "_c" in node.in_connectors and not same_memory(node, state, "_c", "_c"):
+                raise ValueError("BF16 GemmEx updates C in place: input and output C must be the same subset")
+            if node.accumulator_type not in (None, dace.float32) or acctype not in (
+                None,
+                "CUBLAS_COMPUTE_32F",
+                "HIPBLAS_COMPUTE_32F",
+            ):
+                raise ValueError("BF16 Gemm requires FP32 accumulation and compute type")
+            if np.iscomplexobj(node.alpha) or np.iscomplexobj(node.beta):
+                raise TypeError("BF16 Gemm requires real alpha and beta")
+            acctype = "CUBLAS_COMPUTE_32F"
+            scale_dtype, cdtype, factort = dace.float32, "float", "Float"
+            func = cls.ex_suffix
         else:
-            raise ValueError("Unsupported type: " + str(dtype))
+            scale_dtype = adesc.dtype.base_type
+            letter, cdtype, factort = cublas_type_metadata(scale_dtype)
+            func = cls.funcname(letter)
 
         call_prefix = cls.environments[0].handle_setup_code(node)
         call_suffix = ""
@@ -327,19 +344,19 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
         if node.alpha not in constants or node.beta not in constants:
             # Deal with complex input constants
             if isinstance(node.alpha, complex):
-                alpha = f"{dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
+                alpha = f"{scale_dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
             else:
-                alpha = f"{dtype.ctype}({node.alpha})"
+                alpha = f"{scale_dtype.ctype}({node.alpha})"
             if isinstance(node.beta, complex):
-                beta = f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
+                beta = f"{scale_dtype.ctype}({node.beta.real}, {node.beta.imag})"
             else:
-                beta = f"{dtype.ctype}({node.beta})"
+                beta = f"{scale_dtype.ctype}({node.beta})"
 
             # Set pointer mode to host
             call_prefix += f"""{cls.check_error}(
             {cls.set_pointer_mode}(__dace_{cls.backend}blas_handle, {cls.pointer_host}));
-            {dtype.ctype} __alpha = {alpha};
-            {dtype.ctype} __beta = {beta};
+            {scale_dtype.ctype} __alpha = {alpha};
+            {scale_dtype.ctype} __beta = {beta};
             """
             call_suffix += f"""{cls.check_error}(
             {cls.set_pointer_mode}(__dace_{cls.backend}blas_handle, {cls.pointer_device}));"""
@@ -356,7 +373,7 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
             opt["arr_prefix"] = arr_prefix = "_conn"
 
         # Matrix multiplication
-        if node.compute_type is None and node.accumulator_type is None and node.algorithm is None:
+        if acctype is None and node.accumulator_type is None and node.algorithm is None:
             opt["backend"] = cls.backend
             opt["backend_op_ta"] = cls.backend_op(opt["ta"])
             opt["backend_op_tb"] = cls.backend_op(opt["tb"])
@@ -371,13 +388,9 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
                 {beta},
                 ({dtype}*){arr_prefix}_c, {ldc}));""".format_map(opt)
         else:
-            if node.compute_type is not None:
-                acctype = node.compute_type
-            elif node.accumulator_type is not None:
-                acc_dtype: dtypes.typeclass = node.accumulator_type
+            if acctype is None:
+                acc_dtype = node.accumulator_type if node.accumulator_type is not None else scale_dtype
                 acctype = f"{cls.backend.upper()}BLAS_COMPUTE_{to_cublas_computetype(acc_dtype)}"
-            else:
-                acctype = f"{cls.backend.upper()}BLAS_COMPUTE_{to_cublas_computetype(dtype)}"
 
             algorithm = f"{cls.backend.upper()}BLAS_GEMM_DEFAULT_TENSOR_OP"
             if node.algorithm is not None:
@@ -404,13 +417,14 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
             """
 
         code = call_prefix + call + call_suffix
-        tasklet = dace.sdfg.nodes.Tasklet(
-            node.name,
-            node.in_connectors,
-            node.out_connectors,
-            code,
-            language=dace.dtypes.Language.CPP,
-        )
+        # BLAS takes pointers even for a one-element matrix. The read of C orders the in-place update,
+        # but must not declare the output pointer a second time in the tasklet.
+        inputs = {arr_prefix + "_a": dtypes.pointer(adesc.dtype), arr_prefix + "_b": dtypes.pointer(bdesc.dtype)}
+        outputs = {arr_prefix + "_c": dtypes.pointer(cdesc.dtype)}
+        if not needs_copy and "_c" in node.in_connectors:
+            next(state.in_edges_by_connector(node, "_c")).dst_conn = "_cin"
+            inputs["_cin"] = dtypes.pointer(cdesc.dtype)
+        tasklet = dace.sdfg.nodes.Tasklet(node.name, inputs, outputs, code, language=dace.dtypes.Language.CPP)
 
         # If buffers are not on the GPU, copy them
         if needs_copy:
@@ -447,14 +461,6 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
             c = nstate.add_write("_c")
             gc = nstate.add_access("_c_gpu")
 
-            # Reset code and connectors
-            tasklet.in_connectors = {"_conn" + k: None for k in tasklet.in_connectors}
-            tasklet.out_connectors = {"_conn" + k: None for k in tasklet.out_connectors}
-
-            # Remove _conn_c from in connectors if it exists
-            if "_conn_c" in tasklet.in_connectors:
-                tasklet.remove_in_connector("_conn_c")
-
             nstate.add_node(tasklet)
             nstate.add_nedge(a, ga, dace.Memlet.from_array("_a", nsdfg.arrays["_a"]))
             nstate.add_nedge(b, gb, dace.Memlet.from_array("_b", nsdfg.arrays["_b"]))
@@ -467,7 +473,7 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
             if not equal_valued(0, node.beta):
                 rc = nstate.add_read("_c")
                 rgc = nstate.add_access("_c_gpu")
-                tasklet.add_in_connector("_conn_cin")
+                tasklet.add_in_connector("_conn_cin", dtype=dtypes.pointer(cdesc.dtype))
                 nstate.add_nedge(rc, rgc, dace.Memlet.from_array("_c", nsdfg.arrays["_c"]))
                 nstate.add_edge(
                     rgc, None, tasklet, "_conn_cin", dace.Memlet.from_array("_c_gpu", nsdfg.arrays["_c_gpu"])
@@ -483,7 +489,6 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
 class ExpandGemmCuBLAS(ExpandGemmGPUBLAS):
     environments = [environments.cublas.cuBLAS]
     backend = "cu"
-    dtype_backend = "cu"
     set_pointer_mode = "cublasSetPointerMode"
     pointer_host = "CUBLAS_POINTER_MODE_HOST"
     pointer_device = "CUBLAS_POINTER_MODE_DEVICE"
