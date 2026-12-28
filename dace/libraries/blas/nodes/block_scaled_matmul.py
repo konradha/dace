@@ -114,8 +114,9 @@ def widen_sdfg(node: BlockScaledMatMul, state: SDFGState, sdfg: SDFG, implementa
     nested = blas_helpers.connector_sdfg(node, state, sdfg)
     convert = nested.add_state("widen")
     product = nested.add_state_after(convert, "product")
+    backend = node.implementations.get(implementation)
     gpu = (
-        implementation in ("cuBLASLt", "cuBLAS")
+        backend in (ExpandBlockScaledMatMulCuBLASLt, ExpandBlockScaledMatMulHipBLASLt)
         or node.schedule == dtypes.ScheduleType.GPU_Device
         or any(nested.arrays[c].storage == dtypes.StorageType.GPU_Global for c in node.matrix_connectors)
     )
@@ -189,9 +190,22 @@ class ExpandBlockScaledMatMulCuBLASLt(ExpandTransformation):
         if FORMATS[node.preset].bits == 6 or (node.preset == "mxfp4" and not node.native_mxfp4):
             return widen_sdfg(node, parent_state, parent_sdfg, "cuBLASLt")
         node.validate(parent_sdfg, parent_state, implementation="cuBLASLt")
-        return blaslt_sdfg(
-            node, parent_state, parent_sdfg, environments.cuBLASLt, tile_plain=node.scale_layout == "plain"
-        )
+        return blaslt_sdfg(node, parent_state, parent_sdfg, environments.cuBLASLt)
+
+
+@library.expansion
+class ExpandBlockScaledMatMulHipBLASLt(ExpandTransformation):
+    """Use hipBLASLt with contiguous E8M0 scales for native MXFP8 and MXFP4 products."""
+
+    environments = [environments.hipBLASLt]
+
+    @staticmethod
+    def expansion(node: BlockScaledMatMul, parent_state: SDFGState, parent_sdfg: SDFG, **kwargs: Any) -> SDFG:
+        """Widen both MXFP6 formats on the GPU before the hipBLASLt product."""
+        if FORMATS[node.preset].bits == 6:
+            return widen_sdfg(node, parent_state, parent_sdfg, "hipBLASLt")
+        node.validate(parent_sdfg, parent_state, implementation="hipBLASLt")
+        return blaslt_sdfg(node, parent_state, parent_sdfg, environments.hipBLASLt)
 
 
 def _storage_name(state: SDFGState, access: nodes.AccessNode) -> str:
@@ -216,6 +230,9 @@ class BlockScaledMatMul(nodes.LibraryNode):
         "dequant": ExpandBlockScaledMatMulDequant,
         "cuBLASLt": ExpandBlockScaledMatMulCuBLASLt,
         "cuBLAS": ExpandBlockScaledMatMulCuBLASLt,
+        "hipBLASLt": ExpandBlockScaledMatMulHipBLASLt,
+        "hipBLAS": ExpandBlockScaledMatMulHipBLASLt,
+        "rocBLAS": ExpandBlockScaledMatMulHipBLASLt,
     }
     default_implementation = None
     bridges_storage = True
@@ -228,7 +245,7 @@ class BlockScaledMatMul(nodes.LibraryNode):
     )
     scale_layout = properties.Property(dtype=str, choices=("plain", "native"), default="plain")
     native_mxfp4 = properties.Property(
-        dtype=bool, default=False, desc="Require native cuBLASLt MXFP4 instead of widening to E4M3."
+        dtype=bool, default=False, desc="Require native MXFP4 instead of widening to E4M3."
     )
     workspace_bytes = properties.Property(
         dtype=int, default=32 * 1024 * 1024, desc="Maximum backend workspace in bytes."
@@ -253,7 +270,7 @@ class BlockScaledMatMul(nodes.LibraryNode):
         :param fp4_low_nibble_first: Whether even FP4 elements use the low nibble.
         :param scale_layout: Plain scale matrices or backend-native storage.
         :param workspace_bytes: Upper bound on backend workspace.
-        :param native_mxfp4: Require native MXFP4 on CUDA compute capability 10.7.
+        :param native_mxfp4: Require native MXFP4 (CUDA compute capability 10.7, always native on HIP).
         """
         super().__init__(name, inputs=["_a", "_a_scale", "_b", "_b_scale"], outputs=["_c"], **kwargs)
         self.preset = preset
@@ -278,11 +295,15 @@ class BlockScaledMatMul(nodes.LibraryNode):
                 or library.get_library("blas").default_implementation
                 or Config.get("library", "blas", "default_implementation")
             )
-        cuda = self.implementations.get(implementation) is ExpandBlockScaledMatMulCuBLASLt
-        if self.scale_layout == "native" and not cuda:
-            raise ValueError(f"{self.label}: native scale layout requires cuBLASLt; use plain scales")
-        if self.native_mxfp4 and (self.preset != "mxfp4" or not cuda):
-            raise ValueError(f"{self.label}: native_mxfp4 requires the mxfp4 preset and cuBLASLt")
+        expansion = self.implementations.get(implementation)
+        cuda = expansion is ExpandBlockScaledMatMulCuBLASLt
+        hip = expansion is ExpandBlockScaledMatMulHipBLASLt
+        if hip and self.preset == "nvfp4":
+            raise ValueError(f"{self.label}: hipBLASLt does not support nvfp4; use explicit dequantization (dequant)")
+        if self.scale_layout == "native" and not (cuda or hip):
+            raise ValueError(f"{self.label}: native scale layout requires cuBLASLt or hipBLASLt; use plain scales")
+        if self.native_mxfp4 and (self.preset != "mxfp4" or not (cuda or hip)):
+            raise ValueError(f"{self.label}: native_mxfp4 requires the mxfp4 preset and cuBLASLt or hipBLASLt")
 
         write = sdutil.out_edge_with_name(self, state, "_c")
         output = _storage_name(state, state.memlet_path(write)[-1].dst)
@@ -297,8 +318,8 @@ class BlockScaledMatMul(nodes.LibraryNode):
         if "_alpha" in self.in_connectors:
             alpha = sdutil.in_edge_with_name(self, state, "_alpha").data
             desc = sdfg.arrays[alpha.data]
-            if cuda and not dtypes.can_access(dtypes.ScheduleType.Default, desc.storage):
-                raise ValueError(f"{self.label}: cuBLASLt requires a host-accessible _alpha scalar")
+            if (cuda or hip) and not dtypes.can_access(dtypes.ScheduleType.Default, desc.storage):
+                raise ValueError(f"{self.label}: {implementation} requires a host-accessible _alpha scalar")
             dtype = desc.dtype
             real = dtype in dtypes.FLOAT_TYPES or dtype in dtypes.INTEGER_TYPES
             if alpha.subset.num_elements() != 1 or not real:
@@ -326,18 +347,35 @@ class BlockScaledMatMul(nodes.LibraryNode):
         m, width = a.shape
         n = b.shape[0]
         k = width * fmt.packing
-        if k % fmt.block_size != 0:
+        if hip:
+            # hipBLASLt checks dynamic dimensions at the call. Its K constraint implies full MX blocks.
+            for dim, extent, multiple in (("M", m, 16), ("N", n, 16), ("K", k, 128)):
+                value = symbolic.resolve_symbol_to_constant(extent, sdfg)
+                if value is not None and (value <= 0 or value % multiple != 0):
+                    raise ValueError(
+                        f"{self.label}: hipBLASLt {dim} ({value}) must be a positive multiple of {multiple}"
+                    )
+            # FP6 already uses one byte per element, so widening does not change the byte count.
+            for name, matrix in zip(self.matrix_connectors, matrices):
+                rows, cols = (symbolic.resolve_symbol_to_constant(x, sdfg) for x in matrix.shape)
+                if rows is None or cols is None:
+                    continue
+                if int(rows) * int(cols) * matrix.desc.dtype.bytes >= 2**32:
+                    raise ValueError(f"{self.label}: hipBLASLt requires {name} to be smaller than 4 GiB")
+        elif k % fmt.block_size != 0:
             raise ValueError(f"{self.label}: K ({k}) must be a multiple of the block size {fmt.block_size}")
         blocks = k // fmt.block_size
-        native = self.scale_layout == "native"
+        tiled = cuda and self.scale_layout == "native"
         for name, matrix, shape in (
             ("_b", b, (n, width)),
-            ("_a_scale", sa, tiled_shape(m, blocks) if native else (m, blocks)),
-            ("_b_scale", sb, tiled_shape(n, blocks) if native else (n, blocks)),
+            ("_a_scale", sa, tiled_shape(m, blocks) if tiled else (m, blocks)),
+            ("_b_scale", sb, tiled_shape(n, blocks) if tiled else (n, blocks)),
             ("_c", c, (m, n)),
         ):
             if any(not symbolic.equal(x, y) for x, y in zip(matrix.shape, shape)):
-                suffix = " for native scales" if native and name.endswith("_scale") else ""
+                suffix = ""
+                if self.scale_layout == "native" and name.endswith("_scale"):
+                    suffix = " for tiled cuBLASLt native scales" if cuda else " for plain hipBLASLt native scales"
                 raise ValueError(f"{self.label}: {name} has shape {matrix.shape}, expected {shape}{suffix}")
 
 
