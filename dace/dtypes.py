@@ -609,10 +609,14 @@ def reduction_identity(dtype: typeclass, red: ReductionType) -> Any:
     return _VALUE_GENERATORS[red](dtype)
 
 
+_LOW_FLOAT_TYPES = {numpy.float16, ml_dtypes.bfloat16, ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e5m2}
+
+
 def result_type_of(lhs, *rhs):
     """
     Returns the largest between two or more types (dace.types.typeclass)
-    according to C semantics.
+    according to C semantics. Distinct FP8, FP16 and BF16 formats promote
+    to FP32, while mixing one of them with a boolean or integer preserves it.
     """
     if len(rhs) == 0:
         rhs = None
@@ -673,6 +677,17 @@ def result_type_of(lhs, *rhs):
         return rhs
     if numpy.issubdtype(rhs_, numpy.integer):
         return lhs
+
+    # Equal types returned above. Widen every distinct low-float pair, not just ties
+    # in byte width, so folding e.g. both FP8 formats and FP16 is order-independent.
+    # A single low float outranks bool and fits in every wider real or complex type.
+    if lhs_ in _LOW_FLOAT_TYPES:
+        if rhs_ in _LOW_FLOAT_TYPES:
+            return float32
+        return lhs if rhs_ is numpy.bool_ else rhs
+    if rhs_ in _LOW_FLOAT_TYPES:
+        return rhs if lhs_ is numpy.bool_ else lhs
+
     # Both sides are floating point numbers
     # A complex type is not simply a wider float: half its width is the imaginary part, so its real
     # component is only ``itemsize // 2``. Comparing byte widths alone therefore ties complex64 with
