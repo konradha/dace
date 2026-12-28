@@ -161,6 +161,51 @@ def test_openmp_reduction_bf16():
     assert float(r[0]) == float(N)
 
 
+@pytest.mark.parametrize("tc", [tc for tc, *_ in LOWP])
+def test_lowp_finite_bounds(tc: dtypes.typeclass) -> None:
+    """Check finite bounds independently of the identities used for reductions."""
+    info = ml_dtypes.finfo(tc.type)
+    assert float(dtypes.min_value(tc)) == float(info.min)
+    assert float(dtypes.max_value(tc)) == float(info.max)
+
+
+@pytest.mark.parametrize("tc", [tc for tc, *_ in LOWP])
+@pytest.mark.parametrize("force_openmp", [False, True], ids=["default", "OpenMP"])
+def test_lowp_extrema_reductions(tc: dtypes.typeclass, force_openmp: bool) -> None:
+    """Compare compiled CPU min and max with NumPy for each low-precision format."""
+    from dace.libraries.standard.nodes.reduce import Reduce
+
+    positive = np.array([3, 5, 0.5, 2, 8, 1, 4, 6], dtype=tc.type)
+    N = positive.size
+
+    @dace.program
+    def extrema(a: tc[N], lo: tc[1], hi: tc[1]):
+        lo[0] = np.min(a)
+        hi[0] = np.max(a)
+
+    sdfg = extrema.to_sdfg(simplify=True)
+    sdfg.name = f"extrema_{tc.to_string()}_{'openmp' if force_openmp else 'default'}"
+    if force_openmp:
+        reduces = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, Reduce)]
+        assert len(reduces) == 2, "expected both min and max to use Reduce nodes"
+        for node in reduces:
+            node.implementation = "OpenMP"
+    compiled = sdfg.compile()
+
+    cases = [positive, -positive]
+    if tc is not dace.float8_e4m3fn:
+        # Only uniform infinities expose a finite seed for min(+inf) or max(-inf).
+        cases.extend([np.full_like(positive, np.inf), np.full_like(positive, -np.inf)])
+
+    for a in cases:
+        expected_min, expected_max = np.min(a), np.max(a)
+        lo = np.zeros(1, dtype=tc.type)
+        hi = np.zeros(1, dtype=tc.type)
+        compiled(a=a, lo=lo, hi=hi)
+        assert float(lo[0]) == float(expected_min)
+        assert float(hi[0]) == float(expected_max)
+
+
 @pytest.mark.gpu
 def test_gpu_cpu_compute_equivalence_bf16():
     # bfloat16 has device arithmetic (__nv_bfloat16), so CPU and GPU must produce identical bytes.
@@ -185,4 +230,8 @@ if __name__ == "__main__":
         test_numpy_roundtrip_and_compute(*args)
     test_sdfg_serialization_roundtrip()
     test_openmp_reduction_bf16()
+    for tc, *_ in LOWP:
+        test_lowp_finite_bounds(tc)
+        test_lowp_extrema_reductions(tc, force_openmp=False)
+        test_lowp_extrema_reductions(tc, force_openmp=True)
     print("fp8/bf16 dtype tests passed")
