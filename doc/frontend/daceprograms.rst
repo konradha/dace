@@ -260,6 +260,36 @@ and compatibility with other codes:
         * Example: :pycode:`dace.pointer(dace.opaque('MPI_Request'))`
 
 
+BF16 and FP8 arrays
+~~~~~~~~~~~~~~~~~~~
+
+Use ``dace.bfloat16`` (BF16), ``dace.float8_e4m3fn`` (FP8 E4M3FN), or ``dace.float8_e5m2`` (FP8 E5M2)
+in type hints. For NumPy input and output arrays, use the matching dtype from ``ml_dtypes``:
+
+.. code-block:: python
+
+    import dace
+    import ml_dtypes
+    import numpy as np
+
+    @dace.program
+    def add_one(a: dace.float8_e4m3fn[4], b: dace.float8_e4m3fn[4]):
+        b[:] = a + 1
+
+    a = np.array([0, 1, -1, 0.5], dtype=ml_dtypes.float8_e4m3fn)
+    b = np.empty_like(a)
+    add_one(a, b)  # b contains [1, 2, 0, 1.5] in E4M3FN
+
+On the CPU, all three formats support elementwise arithmetic, comparisons, ``np.where``, and
+``np.min`` and ``np.max`` reductions. For two matrices of the same low-precision type, ``a @ b``
+returns that type. The ``pure`` BLAS implementation multiplies and accumulates in FP32, then casts
+each result once to the output type. Assigning ``a @ b`` to an FP32 array does not change the
+inferred type of the product.
+
+On the GPU, DaCe supports host-device copies of all three formats and elementwise arithmetic on BF16.
+General elementwise FP8 arithmetic is not supported on the GPU.
+
+
 Closure (arguments, fields, and globals)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
