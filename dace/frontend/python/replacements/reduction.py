@@ -198,14 +198,16 @@ def _mean(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None):
 @oprepo.replaces("numpy.max")
 @oprepo.replaces("numpy.amax")
 def _max(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, initial=None):
-    initial = initial if initial is not None else dtypes.min_value(sdfg.arrays[a].dtype)
+    if initial is None:
+        initial = dtypes.reduction_identity(sdfg.arrays[a].dtype, dtypes.ReductionType.Max)
     return reduce(pv, sdfg, state, "lambda x, y: max(x, y)", a, axis=axis, identity=initial)
 
 
 @oprepo.replaces("numpy.min")
 @oprepo.replaces("numpy.amin")
 def _min(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, axis=None, initial=None):
-    initial = initial if initial is not None else dtypes.max_value(sdfg.arrays[a].dtype)
+    if initial is None:
+        initial = dtypes.reduction_identity(sdfg.arrays[a].dtype, dtypes.ReductionType.Min)
     return reduce(pv, sdfg, state, "lambda x, y: min(x, y)", a, axis=axis, identity=initial)
 
 

@@ -559,7 +559,7 @@ class typeclass:
 
 
 def max_value(dtype: typeclass):
-    """Get a max value literal for `dtype`."""
+    """Get the largest finite value for `dtype`."""
     nptype = dtype.as_numpy_dtype()
     if nptype == numpy.bool_:
         return True
@@ -567,12 +567,14 @@ def max_value(dtype: typeclass):
         return numpy.iinfo(nptype).max
     elif numpy.issubdtype(nptype, numpy.floating):
         return numpy.finfo(nptype).max
+    elif dtype in FLOAT_TYPES:
+        return ml_dtypes.finfo(nptype).max
 
     raise TypeError(f'Unsupported type "{dtype}" for maximum')
 
 
 def min_value(dtype: typeclass):
-    """Get a min value literal for `dtype`."""
+    """Get the smallest finite value for `dtype`."""
     nptype = dtype.as_numpy_dtype()
     if nptype == numpy.bool_:
         return False
@@ -580,6 +582,8 @@ def min_value(dtype: typeclass):
         return numpy.iinfo(nptype).min
     elif numpy.issubdtype(nptype, numpy.floating):
         return numpy.finfo(nptype).min
+    elif dtype in FLOAT_TYPES:
+        return ml_dtypes.finfo(nptype).min
 
     raise TypeError(f'Unsupported type "{dtype}" for minimum')
 
@@ -591,8 +595,15 @@ def reduction_identity(dtype: typeclass, red: ReductionType) -> Any:
 
     :param dtype: Input type.
     :param red: Reduction type.
-    :return: Identity value in input type, or None if not found.
+    :return: Identity value representable in the input type, or None if not found.
     """
+    # Finite bounds would clamp min(+inf) and max(-inf). E4M3FN has no infinities.
+    if dtype in (bfloat16, float8_e5m2):
+        if red == ReductionType.Min:
+            return numpy.inf
+        if red == ReductionType.Max:
+            return -numpy.inf
+
     _VALUE_GENERATORS = {
         ReductionType.Custom: lambda x: None,
         ReductionType.Min: max_value,

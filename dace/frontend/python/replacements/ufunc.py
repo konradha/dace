@@ -1875,12 +1875,10 @@ def implement_ufunc_reduce(
             else:
                 initial = intermediate_name
 
-    # Special case for infinity
+    # Resolve the +/- infinity sentinels to identities representable in the result type.
     if np.isinf(initial):
-        if np.sign(initial) < 0:
-            initial = dtypes.min_value(result_type)
-        else:
-            initial = dtypes.max_value(result_type)
+        reduction = dtypes.ReductionType.Max if initial < 0 else dtypes.ReductionType.Min
+        initial = dtypes.reduction_identity(result_type, reduction)
 
     # Create subgraph
     if isinstance(inputs[0], str) and inputs[0] in sdfg.arrays.keys():
