@@ -1,0 +1,4 @@
+device,preset,size,route,diagnostic
+cuda,mxfp8_e5m2,4096,cuBLASLt,"cuBLASLt mxfp8_e5m2 M=4096, N=4096, K=4096: cublasLtMatmulAlgoGetHeuristic: status=CUBLAS_STATUS_NOT_SUPPORTED; select dequant explicitly instead"
+cuda,mxfp8_e5m2,8192,cuBLASLt,"cuBLASLt mxfp8_e5m2 M=8192, N=8192, K=8192: cublasLtMatmulAlgoGetHeuristic: status=CUBLAS_STATUS_NOT_SUPPORTED; select dequant explicitly instead"
+cuda,mxfp8_e5m2,16384,cuBLASLt,"cuBLASLt mxfp8_e5m2 M=16384, N=16384, K=16384: cublasLtMatmulAlgoGetHeuristic: status=CUBLAS_STATUS_NOT_SUPPORTED; select dequant explicitly instead"
