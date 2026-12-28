@@ -34,6 +34,25 @@ bash lowp/build.sh --stage gfx950 offline/gfx950
 
 Transfer the checkout and the complete target wheelhouse (including `MACHINE.sha256`) to a shared filesystem visible to the job. The compiler, drivers, toolkit headers, shared libraries and local development tools are system prerequisites, not supplied by this wheelhouse.
 
+## Stage real ICON metrics (optional)
+
+Use the [C2SM/ICON4Py](https://github.com/C2SM/icon4py) EXCLAIM Swiss regional grid `MCH_CH_R04B09`, one MPI task, version 13. On a connected host with NumPy, stream the [CSCS experiment archive](https://rgw.cscs.ch/c2sm:testdata/experiments/mpitask1_exclaim_ch_r04b09_dsl_v13.tar.gz) (about 6.39 GB) without unpacking it:
+
+```bash
+set -o pipefail
+curl -fL https://rgw.cscs.ch/c2sm:testdata/experiments/mpitask1_exclaim_ch_r04b09_dsl_v13.tar.gz |
+    python lowp/icon_metrics.py --source - --output metrics.npz
+```
+
+For offline staging, replace `-` with the local `.tar.gz` or the extracted directory **containing** `ser_data/` and omit `curl`. The script makes no network requests. It reads two `(31584, 65)` little-endian FP64 fields in Fortran order and checks their raw bytes before writing the NPZ:
+
+| Archive member | SHA-256 |
+| --- | --- |
+| `ser_data/icon_pydycore_rank0_ddxn_z_full.dat` | `266640f5b73c8c0f9a93d04a6389f9b6b26dd00c1f5a1077061611b4c092c9b2` |
+| `ser_data/icon_pydycore_rank0_ddxt_z_full.dat` | `487f349b34ac87e7b1b1667b6ffcc0ff31fa2a0ab60d0073a92d009acc0c3bd5` |
+
+Transfer only `metrics.npz` with the benchmark inputs; keep data out of version control. The stencil repeats or truncates the flattened fields to fit each working set. Velocities remain synthetic. Without `LOWP_METRICS` (or `--metrics metrics.npz` when invoking `stencil.py` directly), the metrics are synthetic too.
+
 ## Offline build and local smoke
 
 `bash lowp/build.sh MACHINE VENV WHEELHOUSE` verifies the wheel checksums and creates a **new** environment from local wheels only. Activate it before running or submitting a job. DaCe itself runs from the checkout; generated programs and direct baselines compile on the target outside the timed regions. Use a writable checkout and a shared, executable filesystem for the environment. Nothing needs to fetch packages or submodules on a compute node.
@@ -78,7 +97,20 @@ sbatch lowp/batch.sh b200 results/b200-block block
 
 The runner captures `metadata.json` first, checks the GPU model and architecture and sets `DACE_LOWP_REQUIRE_GPU=1`. Before any timing, `pytest -x -m gpu` runs dtype conformance plus the selected suites' BF16 GEMM, storage narrowing, or block dequantization and Lt tests. Only MI300A omits Lt. A failure, skip or missing test module stops the job; inspect `conformance.xml` and the job log. Do not time a failed route or substitute a different implementation. An unsupported optional probe is not a measured result.
 
-Full runs use the suite defaults (sizes 4096, 8192 and 16384; at least 30 repetitions after warmup). For ICON, optionally export `LOWP_METRICS` as the path to a local `.npz` containing `ddxn_z_full` and `ddxt_z_full`; otherwise treat the inputs as synthetic. Respect the stencil's accuracy and MI300A speedup stop conditions; a partial run is not a complete comparison.
+Full runs use the suite defaults (sizes 4096, 8192 and 16384; at least 30 repetitions after warmup). Respect the stencil's accuracy and MI300A speedup stop conditions; a partial run is not a complete comparison.
+
+To use the staged fields for `stencil` or `all`, set `LOWP_METRICS` for the run. For a batch submission, export it as a path visible to the job. For example, on an allocated B200:
+
+```bash
+LOWP_METRICS=metrics.npz bash lowp/run.sh b200 results/b200-icon stencil
+```
+
+Alternatively, with NumPy and an authenticated Modal client on the submitting host, run one bounded B200 job. The launcher checks both shapes and hashes locally and uploads only a rebuilt pair of verified fields as `/work/icon_metrics.npz`, not the original file or its local path. Leave `LOWP_METRICS` unset to omit the input mount. Write results under `/tmp/results` in the container (return limit: 8 MiB, 256 files).
+
+```bash
+LOWP_METRICS=metrics.npz python lowp/modal_run.py --output results/modal-icon -- \
+    bash lowp/run.sh b200 /tmp/results stencil
+```
 
 ## Reproduce the report
 

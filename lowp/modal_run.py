@@ -88,8 +88,15 @@ image = (
 )
 
 if modal.is_local():
-    # Keep both mounts explicit: neither Modal's source discovery nor the image build needs the checkout.
+    # Keep mounts explicit: neither Modal's source discovery nor the image build needs the checkout.
     staging = tempfile.TemporaryDirectory()
+    if metrics := os.environ.get("LOWP_METRICS"):
+        from icon_metrics import stage_verified_npz
+
+        verified = Path(staging.name) / "icon_metrics.npz"
+        stage_verified_npz(Path(metrics), verified)
+        remote = "/work/icon_metrics.npz"
+        image = image.env({"LOWP_METRICS": remote}).add_local_file(verified, remote)
     bundle = Path(staging.name) / "source.tar"
     _pack_sources(bundle)
     image = image.add_local_file(__file__, "/work/modal_run.py").add_local_file(bundle, "/tmp/source.tar")
