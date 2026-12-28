@@ -7,6 +7,7 @@ from dace import SDFG, dtypes, properties
 from dace.codegen import common
 from dace.libraries.blas.environments import intel_mkl as mkl
 from dace.libraries.blas.environments import openblas
+from dace.libraries.blas.nodes import BlockScaledMatMul
 from dace.libraries.fft import environments as fft_environments
 from dace.libraries.standard.nodes import Reduce
 from dace.sdfg import infer_types, nodes
@@ -126,6 +127,10 @@ class SetFastImplementations(ppl.Pass):
         return visited or None
 
     def _set_implementation(self, node: nodes.LibraryNode, state: SDFGState, priority: list[str]):
+        # The requested route determines how block-scaled data reaches BLAS, not just which BLAS runs.
+        if isinstance(node, BlockScaledMatMul) and node.implementation is not None:
+            return
+
         on_gpu = self.device == dtypes.DeviceType.GPU
         # NOTE: LibraryNodes with sequential schedule on GPU must be expanded to CUDA kernel-compatible code.
         # NOTE: Pure implementations are a safe choice for now but this should be revisited in the future.

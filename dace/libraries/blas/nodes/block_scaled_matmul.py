@@ -12,6 +12,7 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python.common import StringLiteral
 from dace.libraries.blas import blas_helpers
 from dace.libraries.blas.block_formats import FORMATS, code_expr, cpp_table, decode_table, scale_table, widening_table
+from dace.libraries.blas.nodes.block_scaled_dequant import ExpandBlockScaledMatMulDequant
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
@@ -179,7 +180,12 @@ class BlockScaledMatMul(nodes.LibraryNode):
     packed FP4 rows use K/2 bytes. The two tensor factors of NVFP4 are combined in ``alpha``.
     """
 
-    implementations = {"pure": ExpandBlockScaledMatMulPure, "widen": ExpandBlockScaledMatMulWiden}
+    implementations = {
+        "pure": ExpandBlockScaledMatMulPure,
+        "widen": ExpandBlockScaledMatMulWiden,
+        "dequant": ExpandBlockScaledMatMulDequant,
+    }
+    bridges_storage = True
     default_implementation = None
     matrix_connectors = ("_a", "_a_scale", "_b", "_b_scale", "_c")
 
