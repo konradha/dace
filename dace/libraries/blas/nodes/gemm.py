@@ -16,7 +16,9 @@ from dace.libraries.blas.blas_helpers import (
     blas_prefix,
     check_access,
     dtype_to_cudadatatype,
+    fp32_product,
     matrix_view,
+    needs_fp32_product,
     packed_unit_extent,
     reject_overlapping_output,
     stepped_strides,
@@ -86,9 +88,9 @@ class ExpandGemmPure(ExpandTransformation):
         edge_b, outer_array_b, shape_b, strides_b = _matrix_operand(bdata)
         edge_c, outer_array_c, _, strides_c = _matrix_operand(cdata)
 
-        dtype_a = outer_array_a.dtype.type
-        dtype_b = outer_array_b.dtype.type
-        dtype_c = dace.dtype_to_typeclass(np.result_type(dtype_a, dtype_b).type)
+        dtype_a = outer_array_a.dtype
+        dtype_b = outer_array_b.dtype
+        dtype_c = outer_array_c.dtype
 
         if node.transA:
             trans_shape_a = list(reversed(shape_a))
@@ -113,28 +115,30 @@ class ExpandGemmPure(ExpandTransformation):
         M, K, N = trans_shape_a[0], trans_shape_a[1], trans_shape_b[1]
         shape_c = (M, N)
 
-        storage = outer_array_a.storage
-
         window_a, strides_a, index_a = _operand_window(edge_a, outer_array_a, shape_a, strides_a)
         window_b, strides_b, index_b = _operand_window(edge_b, outer_array_b, shape_b, strides_b)
         window_c, strides_c, index_c = _operand_window(edge_c, outer_array_c, shape_c, strides_c)
-        _, array_a = sdfg.add_array("_a", window_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
-        _, array_b = sdfg.add_array("_b", window_b, dtype_b, strides=strides_b, storage=outer_array_b.storage)
-        _, array_c = sdfg.add_array("_c", window_c, dtype_c, strides=strides_c, storage=outer_array_c.storage)
+        sdfg.add_array("_a", window_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
+        sdfg.add_array("_b", window_b, dtype_b, strides=strides_b, storage=outer_array_b.storage)
+        sdfg.add_array("_c", window_c, dtype_c, strides=strides_c, storage=outer_array_c.storage)
+
+        ranges = {f"__i{i}": f"0:{s}" for i, s in enumerate([M, N, K])}
+        a = dace.Memlet.simple("_a", index_a("__i2", "__i0") if node.transA else index_a("__i0", "__i2"))
+        b = dace.Memlet.simple("_b", index_b("__i1", "__i2") if node.transB else index_b("__i2", "__i1"))
+        c = index_c("__i0", "__i1")
+        if needs_fp32_product(dtype_a, dtype_b, dtype_c):
+            return fp32_product(node, sdfg, ranges, a, b, "_c", c)
 
         if equal_valued(1, node.alpha):
             mul_program = "__out = __a * __b"
         else:
-            mul_program = f"__out = {_cast_to_dtype_str(node.alpha, dtype_a)} * __a * __b"
+            mul_program = f"__out = {_cast_to_dtype_str(node.alpha, dtype_a.type)} * __a * __b"
 
         if equal_valued(1, node.beta):
             state = sdfg.add_state(node.label + "_state")
         else:
             init_state = sdfg.add_state(node.label + "_initstate")
             state = sdfg.add_state_after(init_state, node.label + "_state")
-
-        mul_out, mul_out_array = "_c", array_c
-        output_nodes = None
 
         # Initialization / beta map
         if equal_valued(0, node.beta):
@@ -143,7 +147,7 @@ class ExpandGemmPure(ExpandTransformation):
                 {"_o%d" % i: f"0:{symstr(d)}" for i, d in enumerate(shape_c)},
                 {},
                 "out = 0",
-                {"out": dace.Memlet.simple(mul_out, index_c("_o0", "_o1"))},
+                {"out": dace.Memlet.simple("_c", index_c("_o0", "_o1"))},
                 external_edges=True,
             )
         elif equal_valued(1, node.beta):
@@ -151,7 +155,7 @@ class ExpandGemmPure(ExpandTransformation):
             pass
         else:
             # Beta map
-            add_program = f"__y = ({_cast_to_dtype_str(node.beta, dtype_a)} * __c)"
+            add_program = f"__y = ({_cast_to_dtype_str(node.beta, dtype_a.type)} * __c)"
 
             # manually broadcasting C to [M, N]
             if list(shape_c) == [M, N]:
@@ -179,15 +183,11 @@ class ExpandGemmPure(ExpandTransformation):
         # Multiplication map
         state.add_mapped_tasklet(
             "gemm",
-            {"__i%d" % i: f"0:{s}" for i, s in enumerate([M, N, K])},
-            {
-                "__a": dace.Memlet.simple("_a", index_a("__i2", "__i0") if node.transA else index_a("__i0", "__i2")),
-                "__b": dace.Memlet.simple("_b", index_b("__i1", "__i2") if node.transB else index_b("__i2", "__i1")),
-            },
+            ranges,
+            {"__a": a, "__b": b},
             mul_program,
-            {"__out": dace.Memlet.simple(mul_out, index_c("__i0", "__i1"), wcr_str="lambda x, y: x + y")},
+            {"__out": dace.Memlet.simple("_c", c, wcr_str="lambda x, y: x + y")},
             external_edges=True,
-            output_nodes=output_nodes,
         )
 
         return sdfg

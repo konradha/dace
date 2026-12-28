@@ -361,6 +361,81 @@ def scale_term(node: nodes.LibraryNode, name: str, value: Any) -> tuple[str, dic
     return f"({value})", {}
 
 
+def needs_fp32_product(*types: dtypes.typeclass) -> bool:
+    """Whether a pure BLAS product must widen its operands and reduction destination to FP32."""
+    return any(dtype in (dtypes.bfloat16, dtypes.float8_e4m3fn, dtypes.float8_e5m2) for dtype in types)
+
+
+def fp32_product(
+    node: nodes.LibraryNode,
+    sdfg: "dace.SDFG",
+    ranges: dict[str, str],
+    lhs: "dace.Memlet",
+    rhs: "dace.Memlet",
+    output: str,
+    indices: str,
+) -> "dace.SDFG":
+    """Reduce products in FP32, then apply the BLAS scales and round once per output element.
+
+    :param node: The product node, optionally with alpha and beta scales.
+    :param sdfg: The expansion with its connector descriptors already declared.
+    :param ranges: The multiplication map, including the reduction dimension.
+    :param lhs: Left operand access in the multiplication map.
+    :param rhs: Right operand access in the multiplication map.
+    :param output: Output connector name.
+    :param indices: Output indices in the multiplication map.
+    :return: The completed expansion.
+    """
+    desc = sdfg.arrays[output]
+    alpha, beta = getattr(node, "alpha", 1), getattr(node, "beta", 0)
+    zero = is_literal_scale(node, "beta", beta, 0)
+    unit = is_literal_scale(node, "alpha", alpha, 1)
+    # A WCR rounds on every update. Only a disposable FP32 output can itself hold the sum.
+    acc = output
+    if desc.dtype != dtypes.float32 or not zero:
+        acc, _ = sdfg.add_transient("_product", desc.shape, dtypes.float32, storage=desc.storage)
+
+    elements = {f"__o{i}": f"0:{symbolic.symstr(d)}" for i, d in enumerate(desc.shape)}
+    index = ", ".join(elements)
+    init = sdfg.add_state(f"{node.label}_init")
+    init.add_mapped_tasklet(
+        "init", elements, {}, "__out = 0", {"__out": dace.Memlet.simple(acc, index)}, external_edges=True
+    )
+    product = sdfg.add_state_after(init, f"{node.label}_product")
+    product.add_mapped_tasklet(
+        "product",
+        ranges,
+        {"__lhs": lhs, "__rhs": rhs},
+        "__out = dace.float32(__lhs) * dace.float32(__rhs)",
+        {"__out": dace.Memlet.simple(acc, indices, wcr_str="lambda x, y: x + y")},
+        external_edges=True,
+    )
+    if acc == output and unit:
+        return sdfg
+
+    inputs = {"__sum": dace.Memlet.simple(acc, index)}
+    result = "__sum"
+    if not unit:
+        term, scales = scale_term(node, "alpha", alpha)
+        inputs.update(scales)
+        result = f"dace.float32({term}) * __sum"
+    if not zero:
+        term, scales = scale_term(node, "beta", beta)
+        inputs.update(scales)
+        inputs["__old"] = dace.Memlet.simple(output, index)
+        result += f" + dace.float32({term}) * dace.float32(__old)"
+    update = sdfg.add_state_after(product, f"{node.label}_update")
+    update.add_mapped_tasklet(
+        "update",
+        elements,
+        inputs,
+        f"__out = dace.{desc.dtype.to_string()}({result})",
+        {"__out": dace.Memlet.simple(output, index)},
+        external_edges=True,
+    )
+    return sdfg
+
+
 def scale_text(node: nodes.LibraryNode, name: str, value: Any, pattern: str = "_{name}") -> Any:
     """The scale ``name`` for a vendor call: the tasklet connector ``pattern`` names if wired, otherwise ``value``."""
     return pattern.format(name=name) if f"_{name}" in node.in_connectors else value

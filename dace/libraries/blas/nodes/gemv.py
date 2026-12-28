@@ -48,9 +48,9 @@ class ExpandGemvPure(ExpandTransformation):
             (edge_x, outer_array_x, _, _, shape_x, strides_x),
             (edge_y, outer_array_y, _, _, shape_y, strides_y),
         ) = gemv_operands(node, parent_state, parent_sdfg)
-        dtype_a = outer_array_a.dtype.type
-        dtype_x = outer_array_x.dtype.type
-        dtype_y = outer_array_y.dtype.type
+        dtype_a = outer_array_a.dtype
+        dtype_x = outer_array_x.dtype
+        dtype_y = outer_array_y.dtype
 
         if outer_array_a.dtype.veclen > 1 or outer_array_x.dtype.veclen > 1:
             raise NotImplementedError("Vectorization for pure GEMV NYI.")
@@ -71,6 +71,12 @@ class ExpandGemvPure(ExpandTransformation):
         _, array_x = sdfg.add_array("_x", shape_x, dtype_x, strides=strides_x, storage=outer_array_x.storage)
         _, array_y = sdfg.add_array("_y", shape_y, dtype_y, strides=strides_y, storage=outer_array_y.storage)
         blas_helpers.add_scale_scalars(sdfg, node, parent_state, parent_sdfg)
+
+        ranges = {"__i0": f"0:{N}", "__i1": f"0:{M}"}
+        a = dace.Memlet.simple("_A", "__i1, __i0" if node.transA else "__i0, __i1")
+        x = dace.Memlet("_x[__i1]")
+        if blas_helpers.needs_fp32_product(dtype_a, dtype_x, dtype_y):
+            return blas_helpers.fp32_product(node, sdfg, ranges, a, x, "_y", "__i0")
 
         alpha, alpha_inputs = blas_helpers.scale_term(node, "alpha", node.alpha)
         beta, beta_inputs = blas_helpers.scale_term(node, "beta", node.beta)
@@ -104,12 +110,8 @@ class ExpandGemvPure(ExpandTransformation):
         # Multiplication map
         state.add_mapped_tasklet(
             "_GEMV_",
-            {"__i%d" % i: f"0:{s}" for i, s in enumerate([N, M])},
-            {
-                "__A": dace.Memlet("_A[{}]".format("__i1, __i0" if node.transA else "__i0, __i1")),
-                "__x": dace.Memlet("_x[__i1]"),
-                **alpha_inputs,
-            },
+            ranges,
+            {"__A": a, "__x": x, **alpha_inputs},
             mul_program,
             {"__out": dace.Memlet(f"{mul_out}[__i0]", wcr="lambda x, y: x + y")},
             external_edges=True,

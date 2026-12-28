@@ -29,17 +29,19 @@ class ExpandDotPure(ExpandTransformation):
 
         n = n or node.n or sz
 
-        dtype_x = desc_x.dtype.type
-        dtype_y = desc_y.dtype.type
-        dtype_result = desc_res.dtype.type
         sdfg = dace.SDFG(node.label + "_sdfg")
 
         if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
             raise NotImplementedError("Pure expansion not implemented for vector types.")
 
-        sdfg.add_array("_x", [n], dtype_x, strides=[stride_x], storage=desc_x.storage)
-        sdfg.add_array("_y", [n], dtype_y, strides=[stride_y], storage=desc_y.storage)
-        sdfg.add_array("_result", [1], dtype_result, storage=desc_res.storage)
+        sdfg.add_array("_x", [n], desc_x.dtype, strides=[stride_x], storage=desc_x.storage)
+        sdfg.add_array("_y", [n], desc_y.dtype, strides=[stride_y], storage=desc_y.storage)
+        sdfg.add_array("_result", [1], desc_res.dtype, storage=desc_res.storage)
+
+        ranges = {"__i": f"0:{n}"}
+        x, y = dace.Memlet("_x[__i]"), dace.Memlet("_y[__i]")
+        if blas_helpers.needs_fp32_product(desc_x.dtype):
+            return blas_helpers.fp32_product(node, sdfg, ranges, x, y, "_result", "0")
 
         # ?dotc conjugates _x; conj of a real operand would promote it to complex
         if node.conjugate and desc_x.dtype.is_complex():
@@ -58,8 +60,8 @@ class ExpandDotPure(ExpandTransformation):
         # Multiplication map
         state.add_mapped_tasklet(
             "dot",
-            {"__i": f"0:{n}"},
-            {"__x": dace.Memlet("_x[__i]"), "__y": dace.Memlet("_y[__i]")},
+            ranges,
+            {"__x": x, "__y": y},
             mul_program,
             {"__out": dace.Memlet("_result[0]", wcr="lambda x, y: x + y")},
             external_edges=True,
