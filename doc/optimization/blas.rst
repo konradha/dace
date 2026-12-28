@@ -41,8 +41,8 @@ setting:
     If a library is installed but cannot be found with the above method or during compilation, the environment variables
     ``CPATH`` / ``LIBRARY_PATH`` / ``LD_LIBRARY_PATH`` may be misconfigured. See :ref:`troubleshooting` for more information.
 
-Block-scaled matrix multiplication on CPU
-------------------------------------------
+Block-scaled matrix multiplication
+----------------------------------
 
 Inside a DaCe program, use ``blas.block_scaled_matmul`` with **already quantized** inputs. It overwrites
 ``c`` with ``alpha * (A @ B.T)``, where ``A`` and ``B`` denote the decoded, scaled matrices. Store **B as
@@ -77,15 +77,47 @@ Supply a separate [M, N] output of type ``float32``, ``bfloat16`` or ``float16``
 
 Set the ``implementation`` of the resulting ``blas.BlockScaledMatMul`` node before expansion:
 
-* ``pure`` computes each block dot product, applies both block scales, and sums the scaled blocks in order.
+* ``pure`` on CPU computes each block dot product, applies both block scales, and sums the scaled blocks in order.
   Both sums use FP32, with one final conversion to the output type.
 * ``widen`` is available only for ``mxfp4`` and the two MXFP6 presets. It converts both operands exactly
   to E4M3 before calling ``pure``, preserving scales and ``alpha``. The conversion adds a pass over each
   operand and temporary storage of one byte per logical element, twice the packed FP4 size.
+* ``dequant`` supports all six presets with plain scales. Two maps decode and scale A and B in FP32.
+  An ordinary FP32 ``Gemm`` then multiplies A by the transpose of B. A final map applies ``alpha`` in
+  FP32 and converts to the output type when needed.
 
 For predictable rounding error, use finite inputs and keep nonzero intermediate results (including scaled
 block sums and the final multiplication by ``alpha``) in the normal FP32 range and the result in range for
 the output type. A finite mathematical result alone does not rule out intermediate overflow or underflow.
+
+Using ``dequant`` on CPU and GPU
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``node.implementation = 'dequant'`` before applying automatic optimizations. On CPU the inner
+``Gemm`` follows the usual BLAS default (``pure`` needs no external BLAS). With a ``GPU_Device``
+schedule or any matrix in ``GPU_Global`` storage, decoding and the final map run on the GPU and
+``Gemm`` uses cuBLAS or hipBLAS. This does not require hardware support for block scaling. Supply a
+runtime ``alpha`` as a host scalar. Host matrices are staged on the device as needed; use device
+arrays to avoid transfers. The operation must be called from outside GPU kernels.
+
+The decoded operands require :math:`4(M+N)K` extra bytes, eight times the packed FP4 element storage
+or four times byte-per-element storage, excluding scales. A ``float16`` or ``bfloat16`` result also
+requires an FP32 product buffer of :math:`4MN` bytes. The two decode maps are separate from ``Gemm``
+so that constant weights can be decoded outside a loop.
+
+With gradual underflow, decoding **every finite element** of a given MX format times an E8M0 scale
+:math:`2^e` is exact in FP32 for the following inclusive exponent ranges:
+
+* ``mxfp4`` and ``mxfp6_e2m3``: -127 to 125.
+* ``mxfp6_e3m2``: -127 to 123.
+* ``mxfp8_e4m3``: -127 to 119.
+* ``mxfp8_e5m2``: -127 to 112.
+
+Larger scales can overflow during decoding. For ``nvfp4``, every finite element times a finite
+UE4M3 block scale is exactly representable in FP32, before applying the tensor scales in ``alpha``.
+These guarantees concern decoding only. ``Gemm`` may sum in a different order than ``pure``;
+individual products can overflow before cancellation, and devices that flush subnormals to zero
+can lose small scales or results.
 
 Block-scaled matrix multiplication on CUDA
 -------------------------------------------

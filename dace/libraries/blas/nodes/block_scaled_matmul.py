@@ -14,6 +14,7 @@ from dace.libraries.blas import blas_helpers, environments
 from dace.libraries.blas.block_formats import FORMATS, code_expr, cpp_table, decode_table, scale_table, widening_table
 from dace.libraries.blas.block_scaled_layout import tiled_shape
 from dace.libraries.blas.nodes.block_scaled_blaslt import blaslt_sdfg, device_operands
+from dace.libraries.blas.nodes.block_scaled_dequant import ExpandBlockScaledMatMulDequant
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
@@ -212,6 +213,7 @@ class BlockScaledMatMul(nodes.LibraryNode):
     implementations = {
         "pure": ExpandBlockScaledMatMulPure,
         "widen": ExpandBlockScaledMatMulWiden,
+        "dequant": ExpandBlockScaledMatMulDequant,
         "cuBLASLt": ExpandBlockScaledMatMulCuBLASLt,
         "cuBLAS": ExpandBlockScaledMatMulCuBLASLt,
     }
