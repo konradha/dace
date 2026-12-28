@@ -7,6 +7,7 @@ import re
 import pytest
 
 import dace
+from dace.libraries import hip_dialect
 from dace.libraries.blas import BatchedMatMul, Dot, Gemm, Gemv, Ger, Scal, Symm, Symv, Syrk
 from dace.libraries.blas.environments import hipblas, rocblas
 
@@ -67,6 +68,17 @@ def test_hip_expansion_speaks_hip(node, inputs, outputs, implementation, expecte
     assert not CUDA_NAMES.search(code), CUDA_NAMES.search(code).group(0)
 
 
+def test_hipblaslt_dialect() -> None:
+    """Translate Lt calls, scale modes and the FP4 extension alongside ordinary BLAS and data-type names."""
+    code = """cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+__state->__dace_cublaslt.matmul(CUDA_R_4F_E2M1, CUDA_R_8F_E4M3, CUDA_R_8F_E5M2, CUDA_R_16BF);"""
+    expected = """hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F);
+hipblasLtMatmulMatrixScale_t mode = HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+__state->__dace_hipblaslt.matmul(HIP_R_4F_E2M1_EXT, HIP_R_8F_E4M3, HIP_R_8F_E5M2, HIP_R_16BF);"""
+    assert hip_dialect.to_hip(code, hip_dialect.BLASLT) == expected
+
+
 def test_rocblas_is_hipblas():
     """rocBLAS, the former name of the HIP BLAS implementation, selects the hipBLAS expansion and environment."""
     for node in (BatchedMatMul, Dot, Gemm, Gemv, Ger, Scal, Symm, Symv, Syrk):
@@ -77,4 +89,5 @@ def test_rocblas_is_hipblas():
 if __name__ == "__main__":
     for case in CASES:
         test_hip_expansion_speaks_hip(*case)
+    test_hipblaslt_dialect()
     test_rocblas_is_hipblas()
