@@ -559,7 +559,7 @@ class typeclass:
 
 
 def max_value(dtype: typeclass):
-    """Get a max value literal for `dtype`."""
+    """Get the largest finite value for `dtype`."""
     nptype = dtype.as_numpy_dtype()
     if nptype == numpy.bool_:
         return True
@@ -567,12 +567,14 @@ def max_value(dtype: typeclass):
         return numpy.iinfo(nptype).max
     elif numpy.issubdtype(nptype, numpy.floating):
         return numpy.finfo(nptype).max
+    elif dtype in FLOAT_TYPES:
+        return ml_dtypes.finfo(nptype).max
 
     raise TypeError(f'Unsupported type "{dtype}" for maximum')
 
 
 def min_value(dtype: typeclass):
-    """Get a min value literal for `dtype`."""
+    """Get the smallest finite value for `dtype`."""
     nptype = dtype.as_numpy_dtype()
     if nptype == numpy.bool_:
         return False
@@ -580,6 +582,8 @@ def min_value(dtype: typeclass):
         return numpy.iinfo(nptype).min
     elif numpy.issubdtype(nptype, numpy.floating):
         return numpy.finfo(nptype).min
+    elif dtype in FLOAT_TYPES:
+        return ml_dtypes.finfo(nptype).min
 
     raise TypeError(f'Unsupported type "{dtype}" for minimum')
 
@@ -591,8 +595,15 @@ def reduction_identity(dtype: typeclass, red: ReductionType) -> Any:
 
     :param dtype: Input type.
     :param red: Reduction type.
-    :return: Identity value in input type, or None if not found.
+    :return: Identity value representable in the input type, or None if not found.
     """
+    # Finite bounds would clamp min(+inf) and max(-inf). E4M3FN has no infinities.
+    if dtype in (bfloat16, float8_e5m2):
+        if red == ReductionType.Min:
+            return numpy.inf
+        if red == ReductionType.Max:
+            return -numpy.inf
+
     _VALUE_GENERATORS = {
         ReductionType.Custom: lambda x: None,
         ReductionType.Min: max_value,
@@ -609,10 +620,14 @@ def reduction_identity(dtype: typeclass, red: ReductionType) -> Any:
     return _VALUE_GENERATORS[red](dtype)
 
 
+_LOW_FLOAT_TYPES = {numpy.float16, ml_dtypes.bfloat16, ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e5m2}
+
+
 def result_type_of(lhs, *rhs):
     """
     Returns the largest between two or more types (dace.types.typeclass)
-    according to C semantics.
+    according to C semantics. Distinct FP8, FP16 and BF16 formats promote
+    to FP32, while mixing one of them with a boolean or integer preserves it.
     """
     if len(rhs) == 0:
         rhs = None
@@ -673,6 +688,17 @@ def result_type_of(lhs, *rhs):
         return rhs
     if numpy.issubdtype(rhs_, numpy.integer):
         return lhs
+
+    # Equal types returned above. Widen every distinct low-float pair, not just ties
+    # in byte width, so folding e.g. both FP8 formats and FP16 is order-independent.
+    # A single low float outranks bool and fits in every wider real or complex type.
+    if lhs_ in _LOW_FLOAT_TYPES:
+        if rhs_ in _LOW_FLOAT_TYPES:
+            return float32
+        return lhs if rhs_ is numpy.bool_ else rhs
+    if rhs_ in _LOW_FLOAT_TYPES:
+        return rhs if lhs_ is numpy.bool_ else lhs
+
     # Both sides are floating point numbers
     # A complex type is not simply a wider float: half its width is the imaginary part, so its real
     # component is only ``itemsize // 2``. Comparing byte widths alone therefore ties complex64 with

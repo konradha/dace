@@ -1,4 +1,6 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+import re
+
 import numpy as np
 
 import dace
@@ -15,6 +17,61 @@ def test_numpy_where():
     for _ in range(10):
         A = np.random.randn(N)
         assert np.allclose(numpy_where(A), np.where(A > 0.5, A, 0.0))
+
+
+def test_numpy_where_and_select_weak_scalars() -> None:
+    """Python literals in either branch and the implicit select default keep float32 arithmetic."""
+
+    @dace.program
+    def weak_scalars(A: dace.float32[N]):
+        positive = A > 0
+        return (
+            np.where(positive, A, 0.0),
+            np.where(positive, 0.0, A),
+            np.where(positive, A, 0),
+            np.where(positive, 0, A),
+            np.select([A > 1, A < -1], [A, -A]),
+        )
+
+    A = np.linspace(-2, 2, N, dtype=np.float32)
+    expected = (
+        np.where(A > 0, A, 0.0),
+        np.where(A > 0, 0.0, A),
+        np.where(A > 0, A, 0),
+        np.where(A > 0, 0, A),
+        np.select([A > 1, A < -1], [A, -A]),
+    )
+    sdfg = weak_scalars.to_sdfg(simplify=False)
+    for i in range(len(expected)):
+        assert sdfg.arrays[f"__return_{i}"].dtype == dace.float32
+    for name, desc in sdfg.arrays.items():
+        assert desc.dtype != dace.float64, name
+
+    code = sdfg.generate_code()[0].clean_code
+    assert "double" not in code and "float64" not in code
+    # Even without an explicit double cast, a bare 0.0 promotes the entire C++ conditional.
+    conditionals = [line for line in code.splitlines() if "?" in line]
+    assert conditionals
+    for line in conditionals:
+        assert not re.search(r"[?:]\s*\(*\s*0\.0\b", line), line
+
+    for result, reference in zip(sdfg(A=A), expected, strict=True):
+        np.testing.assert_array_equal(result, reference, strict=True)
+
+
+def test_numpy_where_strong_float64_scalar() -> None:
+    """An explicitly typed scalar must widen the result, unlike a Python literal."""
+
+    @dace.program
+    def strong_scalar(A: dace.float32[N], fallback: dace.float64):
+        return np.where(A > 0, A, fallback)
+
+    A = np.linspace(-2, 2, N, dtype=np.float32)
+    fallback = np.float64(1 + 2**-40)
+    expected = np.where(A > 0, A, fallback)
+    sdfg = strong_scalar.to_sdfg(simplify=False)
+    assert sdfg.arrays["__return"].dtype == dace.float64
+    np.testing.assert_array_equal(sdfg(A=A, fallback=fallback), expected, strict=True)
 
 
 def test_numpy_select():
@@ -96,6 +153,8 @@ def test_numpy_where_with_a_condition_wider_than_the_operands():
 
 if __name__ == "__main__":
     test_numpy_where()
+    test_numpy_where_and_select_weak_scalars()
+    test_numpy_where_strong_float64_scalar()
     test_numpy_select()
     test_numpy_where_uses_the_merge_library_node()
     test_numpy_where_partial_broadcast()

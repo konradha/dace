@@ -25,6 +25,7 @@ from dace.frontend.python.replacements.utils import (
 )
 
 numpy_version = np.lib.NumpyVersion(np.__version__)
+_FLOAT_TYPES = dtypes.FLOAT_TYPES | {dtype.type for dtype in dtypes.FLOAT_TYPES}
 
 # Modulo functions a program calls like builtins (semantics in ``symbolic.MODULO_FUNCTIONS``)
 MODULO_CALLS = ("PyMod", "FtnMod", "FtnModulo")
@@ -191,7 +192,6 @@ def _result_type(
             raise TypeError(f"Type {type(arg)} of argument {arg} is not supported")
 
     complex_types = {dtypes.complex64, dtypes.complex128, np.complex64, np.complex128}
-    float_types = {dtypes.float16, dtypes.float32, dtypes.float64, np.float16, np.float32, np.float64}
     signed_types = {dtypes.int8, dtypes.int16, dtypes.int32, dtypes.int64, np.int8, np.int16, np.int32, np.int64}
     # unsigned_types = {np.uint8, np.uint16, np.uint32, np.uint64}
 
@@ -199,7 +199,7 @@ def _result_type(
     for dtype in datatypes:
         if dtype in complex_types:
             coarse_types.append(3)  # complex
-        elif dtype in float_types:
+        elif dtype in _FLOAT_TYPES:
             coarse_types.append(2)  # float
         elif dtype in signed_types:
             coarse_types.append(1)  # signed integer, bool
@@ -273,7 +273,8 @@ def _result_type(
             # Floor division with at least one float argument
             elif operator == "FloorDiv" and max(type1, type2) == 2:
                 if type1 == type2:
-                    restype = eval(f"dtypes.float{8 * max_bytes}")
+                    # Width alone cannot distinguish half from bfloat16, or the two FP8 formats.
+                    restype = np_result_type([dtype1.type, dtype2.type])
                 else:
                     restype = dtypes.float64
             # Floor division between integers
@@ -381,7 +382,7 @@ def _result_type(
         coarse_result_type = None
         if result_type in complex_types:
             coarse_result_type = 3  # complex
-        elif result_type in float_types:
+        elif result_type in _FLOAT_TYPES:
             coarse_result_type = 2  # float
         elif result_type in signed_types:
             coarse_result_type = 1  # signed integer, bool

@@ -10,8 +10,7 @@ import pytest
 import dace
 from dace import dtypes
 
-SCALARS = [
-    dace.bool_,
+INTEGERS = [
     dace.int8,
     dace.uint8,
     dace.int16,
@@ -20,15 +19,22 @@ SCALARS = [
     dace.uint32,
     dace.int64,
     dace.uint64,
+]
+ML_FLOATS = [dace.bfloat16, dace.float8_e4m3fn, dace.float8_e5m2]
+LOW_FLOATS = [dace.float16, *ML_FLOATS]
+SCALARS = [
+    dace.bool_,
+    *INTEGERS,
     dace.float16,
     dace.float32,
     dace.float64,
     dace.complex64,
     dace.complex128,
+    *ML_FLOATS,
 ]
 
 
-def test_result_type_of_is_commutative():
+def test_result_type_of_is_commutative() -> None:
     """Callers fold this over unordered containers, so an answer that depends on argument order is
     an answer that depends on iteration order."""
     for lhs, rhs in itertools.permutations(SCALARS, 2):
@@ -37,7 +43,7 @@ def test_result_type_of_is_commutative():
         )
 
 
-def test_result_type_of_is_order_independent_when_folded():
+def test_result_type_of_is_order_independent_when_folded() -> None:
     """The commutativity above is not enough on its own: a fold visits the types pairwise, so the
     property that matters to a caller is that every permutation reaches the same type."""
     for triple in itertools.combinations(SCALARS, 3):
@@ -45,17 +51,31 @@ def test_result_type_of_is_order_independent_when_folded():
         assert len(promoted) == 1, f"{[str(t) for t in triple]} folds to {sorted(promoted)} depending on the order"
 
 
-@pytest.mark.parametrize(
-    "real,complex_",
-    [
-        (dace.float16, dace.complex64),
-        (dace.float32, dace.complex64),
-        (dace.float64, dace.complex64),
-        (dace.float64, dace.complex128),
-        (dace.float32, dace.complex128),
-    ],
-)
-def test_mixing_a_float_and_a_complex_type_keeps_both_parts(real, complex_):
+def test_distinct_low_floats_promote_to_float32() -> None:
+    """Only distinct pairs widen, including FP8 with FP16 or BF16, so that folds agree."""
+    for lhs, rhs in itertools.product(LOW_FLOATS, repeat=2):
+        expected = lhs if lhs == rhs else dace.float32
+        assert dtypes.result_type_of(lhs, rhs) == expected, (lhs, rhs)
+
+
+def test_low_floats_with_bool_or_integer_keep_the_float_type() -> None:
+    """DaCe keeps the floating type even for a wide integer, and a bool must not displace FP8."""
+    for real, other in itertools.product(LOW_FLOATS, [dace.bool_, *INTEGERS]):
+        assert dtypes.result_type_of(real, other) == real, (real, other)
+        assert dtypes.result_type_of(other, real) == real, (other, real)
+
+
+REAL_COMPLEX_PAIRS = [
+    (dace.float16, dace.complex64),
+    (dace.float32, dace.complex64),
+    (dace.float64, dace.complex64),
+    (dace.float64, dace.complex128),
+    (dace.float32, dace.complex128),
+]
+
+
+@pytest.mark.parametrize("real,complex_", REAL_COMPLEX_PAIRS)
+def test_mixing_a_float_and_a_complex_type_keeps_both_parts(real: dtypes.typeclass, complex_: dtypes.typeclass) -> None:
     """A complex type carries its real part in HALF its width, so a byte-width comparison ties
     complex64 with float64. That tie used to be settled by argument order: one way round the result
     was ``double`` and the imaginary part was gone. The result must be complex, and wide enough for
@@ -65,7 +85,7 @@ def test_mixing_a_float_and_a_complex_type_keeps_both_parts(real, complex_):
         assert got.as_numpy_dtype() == expected, f"{real} with {complex_} promoted to {got}, expected {expected}"
 
 
-def test_float64_with_complex64_is_the_regression():
+def test_float64_with_complex64_is_the_regression() -> None:
     """The reported case, spelled out: neither order may answer ``double`` (imaginary part dropped)
     nor ``complex64`` (half the real precision dropped)."""
     assert dtypes.result_type_of(dace.float64, dace.complex64) == dace.complex128
@@ -73,4 +93,10 @@ def test_float64_with_complex64_is_the_regression():
 
 
 if __name__ == "__main__":
-    pytest.main([__file__])
+    test_result_type_of_is_commutative()
+    test_result_type_of_is_order_independent_when_folded()
+    test_distinct_low_floats_promote_to_float32()
+    test_low_floats_with_bool_or_integer_keep_the_float_type()
+    for real, complex_ in REAL_COMPLEX_PAIRS:
+        test_mixing_a_float_and_a_complex_type_keeps_both_parts(real, complex_)
+    test_float64_with_complex64_is_the_regression()

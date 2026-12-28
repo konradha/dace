@@ -14,6 +14,8 @@ from dace.libraries.blas.blas_helpers import (
     check_access,
     check_one_device,
     dtype_to_cudadatatype,
+    fp32_product,
+    needs_fp32_product,
     to_blastype,
     to_cublas_computetype,
 )
@@ -32,40 +34,43 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         (
             (edge_a, outer_array_a, shape_a, strides_a, _, _),
             (edge_b, outer_array_b, shape_b, strides_b, _, _),
-            cdata,
+            (_, cdesc, window_c, strides_c, _, _),
         ) = _get_matmul_operands(node, parent_state, parent_sdfg)
-        outedge = parent_state.out_edges(node)[0]
-        cdesc = parent_sdfg.arrays[outedge.data.data]
-        bopt = _get_batchmm_opts(shape_a, strides_a, shape_b, strides_b, cdesc.shape, cdesc.strides)
-
-        res = equal(shape_a[-1], shape_b[-2])
+        bopt = _get_batchmm_opts(shape_a, strides_a, shape_b, strides_b, window_c, strides_c)
+        m, k = reversed(shape_a[-2:]) if node.transA else shape_a[-2:]
+        k_b, n = reversed(shape_b[-2:]) if node.transB else shape_b[-2:]
+        res = equal(k, k_b)
         if res is None:
-            warnings.warn(
-                f"First matrix columns {shape_a[-1]} may not match second matrix rows {shape_b[-2]}", UserWarning
-            )
+            warnings.warn(f"First matrix columns {k} may not match second matrix rows {k_b}", UserWarning)
         elif not res:
             raise SyntaxError("Matrix sizes must match")
 
-        # Determine output shape based on batch options
-        if bopt:
-            # Use batch dimensions from bopt (may be multi-dimensional)
-            batch_dims = bopt.get("batch_dims", [bopt["b"]])
-            shape_c = tuple(batch_dims) + (shape_a[-2], shape_b[-1])
-        else:
-            shape_c = (shape_a[-2], shape_b[-1])
-
-        dtype_a = outer_array_a.dtype.type
-        dtype_b = outer_array_b.dtype.type
-        dtype_c = cdesc.dtype.type
+        shape_c = (*bopt.get("batch_dims", ()), m, n)
+        dtype_a = outer_array_a.dtype
+        dtype_b = outer_array_b.dtype
+        dtype_c = cdesc.dtype
 
         check_one_device(outer_array_a, outer_array_b)
 
         # Create replacement SDFG
         sdfg = dace.SDFG(node.label + "_sdfg")
 
-        _, array_a = sdfg.add_array("_a", shape_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
-        _, array_b = sdfg.add_array("_b", shape_b, dtype_b, strides=strides_b, storage=outer_array_b.storage)
-        _, array_c = sdfg.add_array("_c", shape_c, dtype_c, strides=cdata[-3], storage=cdesc.storage)
+        sdfg.add_array("_a", shape_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
+        sdfg.add_array("_b", shape_b, dtype_b, strides=strides_b, storage=outer_array_b.storage)
+        sdfg.add_array("_c", shape_c, dtype_c, strides=strides_c, storage=cdesc.storage)
+
+        batch = [f"__i{i}" for i in range(len(shape_c) - 2)]
+        map_params = {i: f"0:{symstr(d)}" for i, d in zip(batch, shape_c)}
+        map_params.update(__im=f"0:{symstr(m)}", __in=f"0:{symstr(n)}", __ik=f"0:{symstr(k)}")
+
+        # Batch axes align from the right, with a singleton axis broadcast at index zero.
+        a_batch = ["0" if d == 1 else batch[i] for i, d in enumerate(shape_a[:-2], len(shape_c) - len(shape_a))]
+        b_batch = ["0" if d == 1 else batch[i] for i, d in enumerate(shape_b[:-2], len(shape_c) - len(shape_b))]
+        a = dace.Memlet.simple("_a", ", ".join([*a_batch, "__ik, __im" if node.transA else "__im, __ik"]))
+        b = dace.Memlet.simple("_b", ", ".join([*b_batch, "__in, __ik" if node.transB else "__ik, __in"]))
+        c_indices = ", ".join([*batch, "__im", "__in"])
+        if needs_fp32_product(dtype_a, dtype_b, dtype_c):
+            return fp32_product(node, sdfg, map_params, a, b, "_c", c_indices)
 
         # Add an initialization state
         init_state = sdfg.add_state()
@@ -80,42 +85,10 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
 
         state = sdfg.add_state_after(init_state, node.label + "_state")
 
-        # Calculate number of batch dimensions in output
-        num_batch_dims = len(shape_c) - 2
-
-        # Build map parameters: batch dimensions + M, N, K
-        map_params = {}
-        for i in range(num_batch_dims):
-            map_params["__i%d" % i] = f"0:{symstr(shape_c[i])}"
-
-        # M, N, K dimensions
-        map_params["__im"] = f"0:{symstr(shape_a[-2])}"
-        map_params["__in"] = f"0:{symstr(shape_b[-1])}"
-        map_params["__ik"] = f"0:{symstr(shape_a[-1])}"
-
-        # Build memlet access patterns
-        # For A: if 2D, use [M, K]; if 3D+, use [batch_indices..., M, K]
-        if len(array_a.shape) == 2:
-            memlet_a = "__im, __ik"
-        else:
-            # Use output batch indices
-            a_batch_indices = ", ".join(["__i%d" % i for i in range(len(array_a.shape) - 2)])
-            memlet_a = f"{a_batch_indices}, __im, __ik"
-
-        # For B: if 2D, use [K, N]; if 3D+, use [batch_indices..., K, N]
-        if len(array_b.shape) == 2:
-            memlet_b = "__ik, __in"
-        else:
-            b_batch_indices = ", ".join(["__i%d" % i for i in range(len(array_b.shape) - 2)])
-            memlet_b = f"{b_batch_indices}, __ik, __in"
-
-        # For C: always has batch dimensions
-        c_indices = ", ".join(["__i%d" % i for i in range(num_batch_dims)]) + ", __im, __in"
-
         state.add_mapped_tasklet(
             "_BatchedMatMult_",
             map_params,
-            {"__a": dace.Memlet.simple("_a", memlet_a), "__b": dace.Memlet.simple("_b", memlet_b)},
+            {"__a": a, "__b": b},
             "__c = __a * __b",
             {"__c": dace.Memlet.simple("_c", c_indices, wcr_str="lambda x, y: x + y")},
             external_edges=True,
@@ -522,6 +495,10 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
             )
 
         # Validate K-dimension compatibility
+        if self.transA:
+            size0[-2:] = reversed(size0[-2:])
+        if self.transB:
+            size1[-2:] = reversed(size1[-2:])
         res = equal(size0[-1], size1[-2])
         if res is None:
             warnings.warn(

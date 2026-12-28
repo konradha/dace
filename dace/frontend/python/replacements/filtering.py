@@ -4,9 +4,11 @@ Contains replacements for filtering functions. This module includes functions fr
 NumPy's Indexing Routines and Sorting, Searching, and Counting Functions.
 """
 
-from dace import SDFG, Memlet, SDFGState, data, dtypes, nodes, subsets
+from numbers import Number
+
+from dace import SDFG, Memlet, SDFGState, data, nodes, subsets
 from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python.replacements.utils import ProgramVisitor, broadcast_together
+from dace.frontend.python.replacements.utils import ProgramVisitor, broadcast_together, cast_str
 
 
 def merge_node_expresses_where(arrays: dict, cond: str, left: str, right: str, out: str) -> bool:
@@ -52,13 +54,13 @@ def _array_array_where(
     sdfg: SDFG,
     state: SDFGState,
     cond_operand: str,
-    left_operand: str = None,
-    right_operand: str = None,
+    left_operand: str | Number | None = None,
+    right_operand: str | Number | None = None,
     generated_nodes: set[nodes.Node] | None = None,
     left_operand_node: nodes.AccessNode | None = None,
     right_operand_node: nodes.AccessNode | None = None,
 ):
-    from dace.frontend.python.replacements.operators import result_type
+    from dace.frontend.python.replacements.operators import _constant_code, result_type
 
     if left_operand is None or right_operand is None:
         raise ValueError("numpy.where is only supported for the case where x and y are given")
@@ -73,20 +75,8 @@ def _array_array_where(
     except KeyError:
         right_arr = None
 
-    left_type = left_arr.dtype if left_arr else dtypes.dtype_to_typeclass(type(left_operand))
-    right_type = right_arr.dtype if right_arr else dtypes.dtype_to_typeclass(type(right_operand))
-
-    # Implicit Python coversion implemented as casting
-    arguments = [cond_arr, left_arr or left_type, right_arr or right_type]
-    tasklet_args = ["__incond", "__in1" if left_arr else left_operand, "__in2" if right_arr else right_operand]
-    result_type, casting = result_type(arguments[1:])
-    left_cast = casting[0]
-    right_cast = casting[1]
-
-    if left_cast is not None:
-        tasklet_args[1] = f"{str(left_cast).replace('::', '.')}({tasklet_args[1]})"
-    if right_cast is not None:
-        tasklet_args[2] = f"{str(right_cast).replace('::', '.')}({tasklet_args[2]})"
+    # Keep Python literals weak for promotion, but pass descriptors for explicitly typed scalars and arrays.
+    restype, (left_cast, right_cast) = result_type([left_arr or left_operand, right_arr or right_operand])
 
     left_shape = left_arr.shape if left_arr else [1]
     right_shape = right_arr.shape if right_arr else [1]
@@ -111,16 +101,46 @@ def _array_array_where(
     storage = left_arr.storage if left_arr else right_arr.storage
 
     out_operand, out_arr = sdfg.add_transient(
-        visitor.get_target_name(), out_shape, result_type, storage, find_new_name=True
+        visitor.get_target_name(), out_shape, restype, storage, find_new_name=True
     )
 
-    if list(out_shape) == [1]:
-        tasklet = state.add_tasklet(
-            "_where_",
-            {"__incond", "__in1", "__in2"},
-            {"__out"},
-            f"__out = {tasklet_args[1]} if __incond else {tasklet_args[2]}",
+    singleton = list(out_shape) == [1]
+    if not singleton and merge_node_expresses_where(
+        sdfg.arrays, cond_operand, left_operand, right_operand, out_operand
+    ):
+        where_as_merge_node(
+            state,
+            cond_operand,
+            left_operand,
+            right_operand,
+            out_operand,
+            left_operand_node,
+            right_operand_node,
+            generated_nodes,
         )
+        return out_operand
+
+    branches = []
+    for arr, operand, connector, cast in (
+        (left_arr, left_operand, "__in1", left_cast),
+        (right_arr, right_operand, "__in2", right_cast),
+    ):
+        if arr is None:
+            # A bare floating literal would promote the C++ conditional to double.
+            expr = _constant_code(operand)
+            cast = cast or cast_str(restype)
+        else:
+            expr = connector
+        branches.append(f"{cast}({expr})" if cast else expr)
+    code = f"__out = {branches[0]} if __incond else {branches[1]}"
+
+    if singleton:
+        connectors = {"__incond"}
+        if left_arr:
+            connectors.add("__in1")
+        if right_arr:
+            connectors.add("__in2")
+        tasklet = state.add_tasklet("_where_", connectors, {"__out"}, code)
         n0 = state.add_read(cond_operand)
         n3 = state.add_write(out_operand)
         if generated_nodes is not None:
@@ -145,17 +165,6 @@ def _array_array_where(
                     generated_nodes.add(n2)
             state.add_edge(n2, None, tasklet, "__in2", Memlet.from_array(right_operand, right_arr))
         state.add_edge(tasklet, "__out", n3, None, Memlet.from_array(out_operand, out_arr))
-    elif merge_node_expresses_where(sdfg.arrays, cond_operand, left_operand, right_operand, out_operand):
-        where_as_merge_node(
-            state,
-            cond_operand,
-            left_operand,
-            right_operand,
-            out_operand,
-            left_operand_node,
-            right_operand_node,
-            generated_nodes,
-        )
     else:
         inputs = {}
         inputs["__incond"] = Memlet.simple(cond_operand, cond_idx)
@@ -173,7 +182,7 @@ def _array_array_where(
             "_where_",
             all_idx_dict,
             inputs,
-            f"__out = {tasklet_args[1]} if __incond else {tasklet_args[2]}",
+            code,
             {"__out": Memlet.simple(out_operand, out_idx)},
             external_edges=True,
             input_nodes=input_nodes,
