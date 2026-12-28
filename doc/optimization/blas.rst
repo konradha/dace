@@ -40,3 +40,49 @@ setting:
 .. note::
     If a library is installed but cannot be found with the above method or during compilation, the environment variables
     ``CPATH`` / ``LIBRARY_PATH`` / ``LD_LIBRARY_PATH`` may be misconfigured. See :ref:`troubleshooting` for more information.
+
+Block-scaled matrix multiplication on CPU
+------------------------------------------
+
+Inside a DaCe program, use ``blas.block_scaled_matmul`` with **already quantized** inputs. It overwrites
+``c`` with ``alpha * (A @ B.T)``, where ``A`` and ``B`` denote the decoded, scaled matrices. Store **B as
+[N, K]**, not [K, N]. For example, with 64 logical elements per row, MXFP4 needs 32 bytes and two scales per row:
+
+.. code-block:: python
+
+    import dace
+    from dace.libraries import blas
+
+    @dace.program
+    def product(a: dace.uint8[3, 32], a_scale: dace.uint8[3, 2],
+                b: dace.uint8[5, 32], b_scale: dace.uint8[5, 2],
+                c: dace.float32[3, 5]):
+        blas.block_scaled_matmul(a, a_scale, b, b_scale, c, preset='mxfp4')
+
+Use the same preset for both operands. All arrays must be contiguous and row-major, without row padding.
+For an operand with R rows (M for A, N for B), use the following element storage:
+
+* ``mxfp8_e4m3`` and ``mxfp8_e5m2``: [R, K] of ``float8_e4m3fn`` and ``float8_e5m2``, respectively,
+  or the corresponding raw ``uint8`` codes.
+* ``mxfp6_e2m3`` and ``mxfp6_e3m2``: [R, K] of ``uint8``, one code in the low six bits of each byte.
+* ``mxfp4`` and ``nvfp4``: [R, K/2] of ``uint8``, two E2M1 codes per byte. The even-indexed element
+  occupies the low nibble by default. Set ``fp4_low_nibble_first=False`` for high nibble first on both inputs.
+
+Use plain scales, one per consecutive block along K. K must be a multiple of the block size.
+All MX presets use [R, K/32] of ``uint8`` E8M0 codes: code :math:`x` means :math:`2^{x-127}` (even for
+code zero), except that 255 means NaN. ``nvfp4`` uses [R, K/16] of ``float8_e4m3fn`` or raw ``uint8``
+UE4M3 codes; the sign bit is ignored. Pass the product of the two NVFP4 tensor scales as ``alpha``.
+This single real scalar defaults to 1 and is applied in FP32. There is no ``beta`` or input C.
+Supply a separate [M, N] output of type ``float32``, ``bfloat16`` or ``float16`` that does not overlap any input.
+
+Set the ``implementation`` of the resulting ``blas.BlockScaledMatMul`` node before expansion:
+
+* ``pure`` computes each block dot product, applies both block scales, and sums the scaled blocks in order.
+  Both sums use FP32, with one final conversion to the output type.
+* ``widen`` is available only for ``mxfp4`` and the two MXFP6 presets. It converts both operands exactly
+  to E4M3 before calling ``pure``, preserving scales and ``alpha``. The conversion adds a pass over each
+  operand and temporary storage of one byte per logical element, twice the packed FP4 size.
+
+For predictable rounding error, use finite inputs and keep nonzero intermediate results (including scaled
+block sums and the final multiplication by ``alpha``) in the normal FP32 range and the result in range for
+the output type. A finite mathematical result alone does not rule out intermediate overflow or underflow.
