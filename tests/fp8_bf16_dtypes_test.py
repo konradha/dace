@@ -15,6 +15,7 @@ import pytest
 
 import dace
 from dace import dtypes
+from dace.frontend.python.parser import DaceProgram
 
 # (typeclass, ml_dtypes scalar, byte width, ctype string, raw-view numpy dtype)
 LOWP = [
@@ -105,6 +106,85 @@ def test_numpy_roundtrip_and_compute(tc, scalar, nbytes, ctype, raw):
     np.testing.assert_array_equal(out.view(raw), expected.view(raw))
 
 
+ARITHMETIC_CASES = [(tc, scalar, "cpu") for tc, scalar, *_ in LOWP] + [
+    pytest.param(dace.bfloat16, ml_dtypes.bfloat16, "gpu", marks=pytest.mark.gpu),
+]
+
+
+def _check_arithmetic(program: DaceProgram, a: np.ndarray, b: np.ndarray, target: str) -> None:
+    """Check inferred types before simplification, then compare every result with NumPy on the same inputs."""
+    expected = program.f(a, b)
+    sdfg = program.to_sdfg(simplify=False)
+    sdfg.name = f"{sdfg.name}_{a.dtype.name}_{target}"
+    for name, desc in sdfg.arrays.items():
+        if desc.transient:
+            assert desc.dtype.as_numpy_dtype() in (a.dtype, np.dtype(np.bool_)), name
+    for i, ref in enumerate(expected):
+        dtype = np.dtype(np.bool_) if ref.dtype == np.bool_ else a.dtype
+        assert sdfg.arrays[f"__return_{i}"].dtype.as_numpy_dtype() == dtype, i
+
+    sdfg.simplify()
+    if target == "gpu":
+        sdfg.apply_gpu_transformations()
+    results = sdfg(a=a, b=b)
+    for i, (actual, ref) in enumerate(zip(results, expected, strict=True)):
+        assert actual.dtype == ref.dtype, i
+        # Compare bits so a zero with the wrong sign cannot pass.
+        np.testing.assert_array_equal(actual.view(np.uint8), ref.view(np.uint8), err_msg=f"result {i}")
+
+
+@pytest.mark.parametrize("tc,scalar,target", ARITHMETIC_CASES)
+def test_lowp_arithmetic(tc: dtypes.typeclass, scalar: type, target: str) -> None:
+    """Arithmetic must preserve the input format; only comparisons produce booleans."""
+    # Keep exponents integral for negative bases.
+    a = np.array([-1.5, -2.5, 1.5, -2, 0.5, 3.5, 2, 1.5], dtype=scalar)
+    b = np.array([-3, 3, 2, -2, 1, -1, 0.5, 1.5], dtype=scalar)
+
+    @dace.program
+    def arithmetic(a: tc[a.size], b: tc[b.size]):
+        return (
+            a * b,
+            -a,
+            a / b,
+            np.sqrt(np.abs(a)),
+            np.exp(a),
+            np.arctan2(a, b),
+            a + b,
+            a - b,
+            a**b,
+            a < b,
+            a <= b,
+            a == b,
+            a != b,
+            a >= b,
+            a > b,
+            np.maximum(a, b),
+            np.where(a < b, a, b),
+        )
+
+    _check_arithmetic(arithmetic, a, b, target)
+
+
+@pytest.mark.parametrize("tc,scalar,target", ARITHMETIC_CASES)
+def test_lowp_divmod(tc: dtypes.typeclass, scalar: type, target: str) -> None:
+    """Floor division and remainder must round independently and follow the divisor's sign for exact remainders."""
+    # In E4M3, 64 // 3 rounds from 21 to 20. Reusing that quotient would give 4 instead of 1 for 64 % 3.
+    dividends = [64, -64, 64, -64, 6, -6, 0.0, -0.0, 1.5, -1.5]
+    divisors = [3, 3, -3, -3, -3, 3, -2, 2, -2, 2]
+    if tc is not dace.float8_e4m3fn:
+        # A quotient too large to represent exactly even in bf16, and 1 // -inf == -1, not floor(-0.0).
+        dividends.extend([1024, 1])
+        divisors.extend([3, -np.inf])
+    a = np.array(dividends, dtype=scalar)
+    b = np.array(divisors, dtype=scalar)
+
+    @dace.program
+    def division(a: tc[a.size], b: tc[b.size]):
+        return a // b, a % b
+
+    _check_arithmetic(division, a, b, target)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("tc,scalar,nbytes,ctype,raw", LOWP)
 def test_gpu_cpu_representation_equivalence(tc, scalar, nbytes, ctype, raw):
@@ -183,6 +263,8 @@ if __name__ == "__main__":
         test_typeclass_registered(*args)
         test_descriptor_serialization_roundtrip(*args)
         test_numpy_roundtrip_and_compute(*args)
+        test_lowp_arithmetic(args[0], args[1], "cpu")
+        test_lowp_divmod(args[0], args[1], "cpu")
     test_sdfg_serialization_roundtrip()
     test_openmp_reduction_bf16()
     print("fp8/bf16 dtype tests passed")
