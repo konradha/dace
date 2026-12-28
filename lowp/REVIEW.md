@@ -17,7 +17,11 @@ Review **13 proposed changes**, not the combined diff. The fourteenth branch, `l
 
 ## B200 evidence by source revision
 
-Only NVIDIA B200 (`sm_100`) ran GPU workloads: CUDA SDK 13.1.115, cuBLAS/cuBLASLt 13.2.1.1, driver 620.70.10. Before timing, 10 Part B GPU cases passed, as did 20 block/error cases (one graph test covering six `dequant` presets, 15 Lt tests and four error-reporting tests). These runs predate the shared HIP dispatch in the integrated code at `738e94b871`; they are not execution tests of that revision.
+Only NVIDIA B200 (`sm_100`) ran GPU workloads: CUDA SDK 13.1.115, cuBLAS/cuBLASLt 13.2.1.1, driver 620.70.10. Before timing, 10 Part B GPU cases passed, as did 20 block/error cases (one graph test covering six `dequant` presets, 15 Lt tests and four error-reporting tests). Full timings below predate the shared HIP dispatch.
+
+After integrating HIP (`738e94b871`), `bash lowp/run.sh b200 /tmp/results all --smoke` passed [26 GPU tests with no skips](results/b200-conformance/conformance.xml) on the [B200 configuration](results/b200-conformance/metadata.json) and completed all three smoke workloads. This reruns the ten Part B and sixteen product tests, not the four separate runtime-error tests. The E5M2 test accepts a precise unsupported-heuristic error, not a substituted result.
+
+The integrated CPU and code-generation checks passed 227 cases with NumPy 2.5.2 / ml_dtypes 0.6.0 and 186 in a narrower selection with NumPy 2.5.3 / ml_dtypes 0.7.0. All pre-commit hooks passed. The two changed Sphinx pages built with no page warnings; a strict build also reported existing unrelated autodoc warnings.
 
 Figures below are synchronized host medians at the largest size: square GEMM with M = N = K = 16,384, or 16,384 planes of 128 × 128 points.
 

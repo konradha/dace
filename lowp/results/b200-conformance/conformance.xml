@@ -1,0 +1,31 @@
+<?xml version='1.0' encoding='utf-8'?>
+<testsuites name="pytest tests">
+  <testsuite name="pytest" errors="0" failures="0" skipped="0" tests="26" time="283.126" timestamp="2026-12-28T17:29:55.180835+00:00">
+    <testcase classname="tests.fp8_bf16_dtypes_test" name="test_lowp_arithmetic[tc3-bfloat16-gpu]" time="14.836" />
+    <testcase classname="tests.fp8_bf16_dtypes_test" name="test_lowp_divmod[tc3-bfloat16-gpu]" time="9.808" />
+    <testcase classname="tests.fp8_bf16_dtypes_test" name="test_gpu_cpu_representation_equivalence[tc0-bfloat16-2-dace::bfloat16-uint16]" time="9.783" />
+    <testcase classname="tests.fp8_bf16_dtypes_test" name="test_gpu_cpu_representation_equivalence[tc1-float8_e4m3fn-1-dace::float8_e4m3fn-uint8]" time="9.797" />
+    <testcase classname="tests.fp8_bf16_dtypes_test" name="test_gpu_cpu_representation_equivalence[tc2-float8_e5m2-1-dace::float8_e5m2-uint8]" time="9.389" />
+    <testcase classname="tests.fp8_bf16_dtypes_test" name="test_gpu_cpu_compute_equivalence_bf16" time="12.865" />
+    <testcase classname="tests.library.blas.bf16_gemm_test" name="test_bf16_matmul" time="22.092" />
+    <testcase classname="tests.library.blas.bf16_gemm_test" name="test_bf16_gemm_scaled[ctype0]" time="9.286" />
+    <testcase classname="tests.library.blas.bf16_gemm_test" name="test_bf16_gemm_scaled[ctype1]" time="13.939" />
+    <testcase classname="tests.passes.narrow_read_only_storage_test" name="test_narrow_before_gpu_transform" time="9.699" />
+    <testcase classname="tests.library.blas.block_scaled_dequant_test" name="test_dequant_gpu" time="11.701" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[host-small-mxfp8_e4m3]" time="12.312" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[host-small-mxfp8_e5m2]" time="9.891" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[host-small-mxfp6_e2m3]" time="9.771" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[host-small-mxfp6_e3m2]" time="9.800" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[host-small-mxfp4]" time="9.853" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[host-small-native_fp4]" time="10.225" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[device-large-mxfp8_e4m3]" time="9.885" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[device-large-mxfp8_e5m2]" time="9.713" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[device-large-mxfp6_e2m3]" time="9.675" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[device-large-mxfp6_e3m2]" time="9.860" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[device-large-mxfp4]" time="9.610" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_lt_product[device-large-native_fp4]" time="9.685" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_parallel_native_and_alignment" time="9.518" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_native_constraints[mxfp4]" time="9.587" />
+    <testcase classname="tests.library.blas.block_scaled_matmul_cudatest" name="test_native_constraints[nvfp4-or-hip-fp8]" time="9.543" />
+  </testsuite>
+</testsuites>

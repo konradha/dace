@@ -1,0 +1,65 @@
+{
+  "device": "cuda",
+  "captured_utc": "2026-12-28T17:29:53.660535+00:00",
+  "host": {
+    "name": "modal",
+    "system": "Linux",
+    "kernel": "4.19.0-gvisor",
+    "machine": "x86_64",
+    "processor": "x86_64",
+    "logical_cpus": 4
+  },
+  "versions": {
+    "python": "3.12.1",
+    "dace": "2.0.0b4",
+    "numpy": "2.5.2",
+    "ml_dtypes": "0.6.0",
+    "checkout_head": null
+  },
+  "dace_config": {
+    "compiler.build_type": "Release",
+    "compiler.cuda.backend": "cuda",
+    "compiler.cuda.cuda_arch": "100",
+    "compiler.cuda.hip_arch": "",
+    "compiler.cuda.default_block_size": "32,1,1",
+    "compiler.cuda.chiplet_number": 0,
+    "compiler.cuda.gpu_stream_scheduler": "auto",
+    "compiler.cuda.max_concurrent_streams": 0,
+    "compiler.cuda.synchronize_on_exit": true,
+    "compiler.cuda.syncdebug": false,
+    "library.blas.default_implementation": "pure",
+    "library.blas.override": false
+  },
+  "timing": {
+    "warmups": 3,
+    "time_ms": "host perf_counter_ns through device-wide completion",
+    "event_ms": "separate pass on a known launch stream; blank if not available"
+  },
+  "gpu": {
+    "name": "NVIDIA B200",
+    "arch": "sm_100",
+    "device_index": 0,
+    "pci_bus_id": "0000:97:00.0",
+    "memory_bytes": 191512838144,
+    "multiprocessors": 148
+  },
+  "clocks": {
+    "rated_core_khz": 1965000,
+    "rated_memory_khz": 3996000,
+    "current_core_khz": 1965000,
+    "current_memory_khz": 3996000
+  },
+  "driver": {
+    "version": "620.70.10",
+    "api_version": 13050
+  },
+  "sdk": {
+    "compiler_version": "13.1.115",
+    "runtime_version": 13050
+  },
+  "libraries": {
+    "cuBLAS": 130201,
+    "cuBLASLt": 130201
+  },
+  "cupy": "14.3.0"
+}
