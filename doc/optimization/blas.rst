@@ -86,3 +86,21 @@ Set the ``implementation`` of the resulting ``blas.BlockScaledMatMul`` node befo
 For predictable rounding error, use finite inputs and keep nonzero intermediate results (including scaled
 block sums and the final multiplication by ``alpha``) in the normal FP32 range and the result in range for
 the output type. A finite mathematical result alone does not rule out intermediate overflow or underflow.
+
+Block-scaled matrix multiplication on CUDA
+-------------------------------------------
+
+Select ``cuBLASLt`` (also ``cuBLAS``) for a block-scaling capable NVIDIA GPU and toolkit. MXFP8 and
+NVFP4 go directly to cuBLASLt. Both MXFP6 presets and MXFP4 use the exact E4M3 widening described
+above, followed by cuBLASLt. To require native MXFP4, set ``native_mxfp4=True``; this requires compute
+capability 10.7 and library support. E5M2 times E5M2 is not a documented cuBLASLt combination. If the
+library cannot run a product, DaCe reports an error instead of changing its precision or implementation.
+
+Keep ``alpha`` on the host. DaCe stages host matrices on the GPU and copies a host result back; use
+``GPU_Global`` arrays to avoid these transfers. The device pointers passed to cuBLASLt and the row
+pitches of A, B and C must be 16-byte aligned. With ``scale_layout='plain'``, DaCe packs the scales on
+the GPU. To reuse prepacked scales, set ``scale_layout='native'`` and supply each buffer as a dense
+matrix with R rounded up to 128 and the number of blocks per row rounded up to four. Store 128-by-4
+tiles consecutively in row-major
+tile order, with zeros for padding. Within each tile the byte offset for local row ``r`` and block ``j``
+is ``(r % 32) * 16 + (r // 32) * 4 + j``. This layout is not valid for ``pure``.
