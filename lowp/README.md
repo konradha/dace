@@ -1,6 +1,9 @@
 <!-- Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved. -->
 # Low-precision hardware runs
 
+**[Start here: review order, branch bases and B200 evidence](REVIEW.md)**<br>
+PR drafts and comparisons: [Part B — low-precision fixes](PART_B.md) · [Part A — block-scaled products](PART_A.md).
+
 Use the benchmark **integration checkout**, not a single feature branch. Run the commands below from its root. Keep the checkout, its revision (including the input revisions if assembled locally), the wheelhouse and the results together. Do not mix machines or reruns in one output directory.
 
 | `MACHINE` | Device | Toolchain and block-scaled path |
