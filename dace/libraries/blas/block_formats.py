@@ -10,7 +10,7 @@ import numpy as np
 
 
 class BlockFormat(NamedTuple):
-    """Element width, elements per scale, ``ml_dtypes`` names and elements per byte."""
+    """A block of ``block_size`` elements shares one scale. Each byte holds ``packing`` element codes of ``bits`` bits."""
 
     bits: int
     block_size: int
@@ -50,19 +50,13 @@ def _decode(dtype: str, bits: int, ignore_sign: bool = False) -> np.ndarray:
 
 
 def decode_table(preset: str) -> np.ndarray:
-    """Return the FP32 values of all unpacked element codes.
-
-    :param preset: Key in :data:`FORMATS`.
-    """
+    """FP32 values indexed by unpacked element code for ``preset`` in :data:`FORMATS`."""
     fmt = FORMATS[preset]
     return _decode(fmt.element, fmt.bits)
 
 
 def scale_table(preset: str) -> np.ndarray:
-    """Return the FP32 values of all 256 scale bytes, including both signs of UE4M3.
-
-    :param preset: Key in :data:`FORMATS`.
-    """
+    """FP32 values indexed by scale byte. For UE4M3, bytes differing only in the sign bit have the same value."""
     scale = FORMATS[preset].scale
     return _decode(scale, 8, ignore_sign=scale == "float8_e4m3fn")
 
@@ -125,11 +119,10 @@ def cpp_table(name: str, table: np.ndarray) -> str:
     :return: A ``constexpr`` array declaration, including the semicolon.
     """
     if table.dtype == np.uint8:
-        ctype = "unsigned char"
-        literals = map(str, table)
+        ctype, literal = "unsigned char", str
     elif table.dtype == np.float32:
-        ctype = "float"
-        literals = map(_float_literal, table)
+        ctype, literal = "float", _float_literal
     else:
         raise TypeError(f"Expected a float32 or uint8 lookup table, got {table.dtype}")
-    return f"constexpr {ctype} {name}[] = {{{', '.join(literals)}}};"
+    values = ", ".join(map(literal, table))
+    return f"constexpr {ctype} {name}[] = {{{values}}};"
