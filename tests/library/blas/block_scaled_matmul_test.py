@@ -70,9 +70,9 @@ def test_small_format_tables() -> None:
     fp4 = np.concatenate((positive, -positive))
     for preset in ("mxfp4", "nvfp4"):
         np.testing.assert_array_equal(decode_table(preset).view(np.uint32), fp4.view(np.uint32))
-    np.testing.assert_array_equal(
-        widening_table("mxfp4"), [0, 48, 56, 60, 64, 68, 72, 76, 128, 176, 184, 188, 192, 196, 200, 204]
-    )
+    # E4M3 encodings of the same eight magnitudes, with the sign bit clear and set.
+    e4m3 = np.array([0x00, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C], np.uint8)
+    np.testing.assert_array_equal(widening_table("mxfp4"), np.concatenate((e4m3, e4m3 | 0x80)))
     for preset, scalar in (("mxfp6_e2m3", ml_dtypes.float6_e2m3fn), ("mxfp6_e3m2", ml_dtypes.float6_e3m2fn)):
         expected = np.arange(64, dtype=np.uint8).view(scalar).astype(np.float32)
         widened = widening_table(preset).view(ml_dtypes.float8_e4m3fn).astype(np.float32)
@@ -82,41 +82,45 @@ def test_small_format_tables() -> None:
 
 @pytest.mark.parametrize("preset", PRESETS)
 def test_pure_and_alternate_representation(preset: str) -> None:
-    """Compare pure to FP64 and compile its typed or widened counterpart alongside it for bitwise comparison."""
+    """Check the raw product against FP64 and require the typed or widened product to match it bit for bit."""
     m, n, k = 3, 4, 64
     rng = np.random.default_rng(42)
     a, sa, fa = quantize(rng.standard_normal((m, k), dtype=np.float32), preset)
     b, sb, fb = quantize(rng.standard_normal((n, k), dtype=np.float32), preset)
     alpha = float(fa * fb) if preset == "nvfp4" else -1.375
     sdfg = make_sdfg(preset, m, n, k, alpha=alpha)
+
+    # FP8 has typed elements, NVFP4 has typed scales. MXFP4 and MXFP6 widen to E4M3 instead.
+    typed = {}
+    if preset in FP8:
+        typed = {"_a": a, "_b": b}
+    elif preset == "nvfp4":
+        typed = {"_a_scale": sa, "_b_scale": sb}
+
     inputs = INPUTS.copy()
+    typed_args = {}
+    for connector, raw in typed.items():
+        name = f"typed_{inputs[connector]}"
+        dtype = FP8.get(preset, dace.float8_e4m3fn)
+        sdfg.add_array(name, raw.shape, dtype)
+        inputs[connector] = name
+        typed_args[name] = np.empty_like(raw, dtype=dtype.type)
+
     other = BlockScaledMatMul("alternate", preset, alpha=alpha)
-    if preset in FP8 or preset == "nvfp4":
-        other.implementation = "pure"
-        typed = ("_a", "_b") if preset in FP8 else ("_a_scale", "_b_scale")
-        for connector in typed:
-            name = inputs[connector]
-            inputs[connector] = f"typed_{name}"
-            sdfg.add_array(inputs[connector], sdfg.arrays[name].shape, FP8.get(preset, dace.float8_e4m3fn))
-    else:
-        other.implementation = "widen"
+    other.implementation = "pure" if typed else "widen"
     sdfg.add_array("alternate_c", [m, n], dace.float32)
     _wire(sdfg.start_state, other, inputs, "alternate_c")
     compiled = sdfg.compile()
-    raw = {"a": a, "sa": sa, "b": b, "sb": sb}
     c = np.empty((m, n), np.float32)
     alternate = np.empty_like(c)
 
     def run() -> None:
-        """Give both nodes identical bytes, with distinct owned buffers for typed arguments."""
-        typed_args = {
-            name: raw[INPUTS[connector]].view(sdfg.arrays[name].dtype.type).copy()
-            for connector, name in inputs.items()
-            if name != INPUTS[connector]
-        }
+        # Keep distinct owned buffers, copying the bits rather than converting the code values.
+        for connector, raw in typed.items():
+            typed_args[inputs[connector]].view(np.uint8)[:] = raw
         c.fill(np.nan)
         alternate.fill(np.nan)
-        compiled(**raw, **typed_args, c=c, alternate_c=alternate)
+        compiled(a=a, sa=sa, b=b, sb=sb, c=c, alternate_c=alternate, **typed_args)
         np.testing.assert_array_equal(alternate.view(np.uint32), c.view(np.uint32))
 
     run()
@@ -130,30 +134,38 @@ def test_pure_and_alternate_representation(preset: str) -> None:
         scales[1] = 0xB8
     else:
         scales = rng.permutation(np.linspace(107, 147, count, dtype=np.uint8))
-    raw["sa"].flat[:] = scales[: sa.size]
-    raw["sb"].flat[:] = scales[sa.size :]
+    sa.flat[:] = scales[: sa.size]
+    sb.flat[:] = scales[sa.size :]
     if preset.startswith("mxfp6"):
-        raw["a"] |= 0xC0
-        raw["b"] |= 0x80
+        # The upper two bits are not part of an FP6 code.
+        a |= 0xC0
+        b |= 0x80
     run()
-    check_result(c, **raw, preset=preset, alpha=alpha)
+    check_result(c, a, sa, b, sb, preset, alpha)
+
     if preset == "nvfp4":
         signed = c.copy()
-        raw["sa"][0, 1] = 0x38
+        sa[0, 1] = 0x38
         run()
         np.testing.assert_array_equal(c, signed)
     elif preset in FP8:
-        raw["sa"].fill(127)
-        raw["sb"].fill(127)
-        raw["a"].fill(0)
-        raw["b"].fill(0x38 if preset == "mxfp8_e4m3" else 0x3C)
-        raw["a"][:, 0] = [0x7F, 0xFF, 0xB8] if preset == "mxfp8_e4m3" else [0x7C, 0xFC, 0x7D]
-        run()
+        # With unit scales and B filled with ones, only A's first column contributes.
+        sa.fill(127)
+        sb.fill(127)
+        a.fill(0)
         if preset == "mxfp8_e4m3":
+            b.fill(0x38)
+            a[:, 0] = [0x7F, 0xFF, 0xB8]  # Both NaNs and -1.
+            run()
             assert np.isnan(c[:2]).all()
             assert (c[2] == -alpha).all()
         else:
-            assert np.isneginf(c[0]).all() and np.isposinf(c[1]).all() and np.isnan(c[2]).all()
+            b.fill(0x3C)
+            a[:, 0] = [0x7C, 0xFC, 0x7D]  # +inf, -inf, NaN. Alpha is negative.
+            run()
+            assert np.isneginf(c[0]).all()
+            assert np.isposinf(c[1]).all()
+            assert np.isnan(c[2]).all()
 
 
 def test_ue8m0_extremes() -> None:
@@ -221,8 +233,9 @@ def test_frontend_widen_and_round_once() -> None:
     high = np.empty_like(low)
     for alpha in (np.float32(1.1), np.float32(-0.75)):
         compiled(a=a, sa=sa, b=b, sb=sb, c=c, d=d, alpha=alpha, low=low, high=high)
-        np.testing.assert_array_equal(low[0], np.tile([48, 56], 16))
-        np.testing.assert_array_equal(high[0], np.tile([56, 48], 16))
+        # The two nibbles of 0x21 encode 0.5 and 1, i.e., E4M3 bytes 0x30 and 0x38.
+        np.testing.assert_array_equal(low[0], np.tile([0x30, 0x38], 16))
+        np.testing.assert_array_equal(high[0], np.tile([0x38, 0x30], 16))
         for output, low_first in ((c, True), (d, False)):
             check_result(output, a, sa, b, sb, "mxfp4", alpha, low_first)
             exact = decode(a, sa, "mxfp4", low_first) @ decode(b, sb, "mxfp4", low_first).T
@@ -257,7 +270,7 @@ def test_mx_quantization(preset: str, peak: float, limit: float, step: float) ->
 def test_nvfp4_quantization() -> None:
     """Separate the tensor factor from UE4M3 block scales and E2M1 rounding."""
     x = np.zeros((1, 48), np.float32)
-    x[0, 0] = 1344
+    x[0, 0] = 0.5 * 6 * 448  # Half the product of the largest element and block scale.
     x[0, 16:19] = [3, 0.625, 0.875]
     codes, scales, factor = quantize(x, "nvfp4")
     assert factor == 0.5
@@ -266,7 +279,7 @@ def test_nvfp4_quantization() -> None:
     assert not codes[0, 16:].any()
 
 
-@pytest.mark.parametrize("name", ["a", "sa", "b", "sb", "c"])
+@pytest.mark.parametrize("name", (*INPUTS.values(), "c"))
 @pytest.mark.parametrize("inner_stride", [1, 2])
 def test_reject_noncontiguous(name: str, inner_stride: int) -> None:
     """Reject row padding even at unit inner stride, and reject gaps within a row."""
@@ -277,7 +290,7 @@ def test_reject_noncontiguous(name: str, inner_stride: int) -> None:
     desc.strides = (pitch, inner_stride)
     desc.total_size = rows * pitch
     node, state = _product(sdfg)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="contiguous row-major"):
         node.validate(sdfg, state)
 
 
@@ -290,7 +303,7 @@ def test_reject_container(name: str, dtype: dace.dtypes.typeclass) -> None:
     sdfg = make_sdfg("mxfp8_e5m2", 3, 4, 64)
     sdfg.arrays[name].dtype = dtype
     node, state = _product(sdfg)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="output _c" if name == "c" else "containers"):
         node.validate(sdfg, state)
 
 
@@ -307,30 +320,31 @@ def test_reject_mismatched_extent(connector: str, axis: int) -> None:
     shape[axis] *= 2
     sdfg.arrays[name] = dace.data.Array(desc.dtype, shape)
     edge.data.subset = dace.subsets.Range.from_array(sdfg.arrays[name])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="has shape"):
         node.validate(sdfg, state)
 
 
 def test_reject_invalid_block_or_layout() -> None:
-    """K=16 is legal for NVFP4 but a partial block for MX; pure cannot read native scale layouts."""
+    """NVFP4 accepts a single 16-element block; MXFP4 rejects a trailing half block."""
     sdfg = make_sdfg("nvfp4", 2, 3, 16)
     node, state = _product(sdfg)
     node.validate(sdfg, state)
     node.scale_layout = "native"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="native scale layout"):
         node.implementations["pure"].expansion(node, state, sdfg)
+
     sdfg = make_sdfg("mxfp4", 2, 3, 48)
     node, state = _product(sdfg)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="block size"):
         node.validate(sdfg, state)
 
 
-@pytest.mark.parametrize("preset", ["mxfp8_e4m3", "mxfp8_e5m2", "nvfp4"])
+@pytest.mark.parametrize("preset", (*FP8, "nvfp4"))
 def test_reject_ineligible_widening(preset: str) -> None:
-    """Neither E5M2 nor the UE4M3 scales of NVFP4 can silently become an MX E4M3 product."""
+    """Widening requires sub-byte elements and MX scales."""
     sdfg = make_sdfg(preset, 2, 3, 32, "widen")
     node, state = _product(sdfg)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="widen requires"):
         node.implementations["widen"].expansion(node, state, sdfg)
 
 
@@ -343,7 +357,7 @@ if __name__ == "__main__":
     for case in MX_CASES:
         test_mx_quantization(*case)
     test_nvfp4_quantization()
-    for name in ("a", "sa", "b", "sb", "c"):
+    for name in (*INPUTS.values(), "c"):
         for stride in (1, 2):
             test_reject_noncontiguous(name, stride)
     for name, dtype in INVALID_TYPES:

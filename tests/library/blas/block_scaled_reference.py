@@ -49,6 +49,8 @@ def quantize(x: np.ndarray, preset: str, low_first: bool = True) -> tuple[np.nda
         peak = max(float(x.max(initial=0)), -float(x.min(initial=0)))
         if peak:
             factor = np.float32(max(peak / (6 * 448), float(np.finfo(np.float32).smallest_subnormal)))
+    else:
+        limit_exponent = np.frexp(limit)[1]
 
     for part in _rows(rows, k):
         values = np.asarray(x[part], dtype=np.float32).reshape(-1, k // block, block)
@@ -59,13 +61,13 @@ def quantize(x: np.ndarray, preset: str, low_first: bool = True) -> tuple[np.nda
             # Quantize the local scale first, then use its *stored* value to normalize.
             local = np.minimum(maxima / (6 * factor), 448).astype(ml_dtypes.float8_e4m3fn)
             scales[part] = local.view(np.uint8)
-            divisors = local.astype(np.float32) * factor
+            divisors = local.astype(np.float32)[..., None] * factor
             scaled = np.zeros_like(values)
-            np.divide(values, divisors[..., None], out=scaled, where=divisors[..., None] != 0)
+            np.divide(values, divisors, out=scaled, where=divisors != 0)
         else:
             # OCP MX v1.0 §6.3: subtract the two floor(log2) values. frexp's
             # offsets cancel, including for maxima just below a power of two.
-            exponents = np.frexp(maxima)[1] - np.frexp(limit)[1]
+            exponents = np.frexp(maxima)[1] - limit_exponent
             exponents[maxima == 0] = 0  # Unit scale for all-zero MX blocks.
             np.clip(exponents, -127, 127, out=exponents)
             scales[part] = exponents + 127
@@ -75,7 +77,9 @@ def quantize(x: np.ndarray, preset: str, low_first: bool = True) -> tuple[np.nda
         np.clip(scaled, -limit, limit, out=scaled)
         raw = scaled.reshape(-1, k).astype(element).view(np.uint8)
         if packed:
-            low, high = (raw[:, ::2], raw[:, 1::2]) if low_first else (raw[:, 1::2], raw[:, ::2])
+            low, high = raw[:, ::2], raw[:, 1::2]
+            if not low_first:
+                low, high = high, low
             np.left_shift(high, 4, out=codes[part])
             codes[part] |= low
         else:
@@ -104,18 +108,18 @@ def decode(codes: np.ndarray, scales: np.ndarray, preset: str, low_first: bool =
         raw = codes[part].view(np.uint8)
         out = result[part]
         if packed:
-            even, odd = (0, 1) if low_first else (1, 0)
-            out[:, even::2] = (raw & 15).view(element)
-            out[:, odd::2] = (raw >> 4).view(element)
+            low, high = (0, 1) if low_first else (1, 0)
+            out[:, low::2] = (raw & 0x0F).view(element)
+            out[:, high::2] = (raw >> 4).view(element)
         elif preset.startswith("mxfp6"):
-            out[:] = (raw & 63).view(element)
+            out[:] = (raw & 0x3F).view(element)
         else:
             out[:] = raw.view(element)
 
         shared = scales[part].view(np.uint8)
         if preset == "nvfp4":
             # UE4M3 ignores the sign bit, even for typed E4M3 input.
-            factors = (shared & 127).view(ml_dtypes.float8_e4m3fn).astype(np.float64)
+            factors = (shared & 0x7F).view(ml_dtypes.float8_e4m3fn).astype(np.float64)
         else:
             factors = np.exp2(shared.astype(np.float64) - 127)
             factors[shared == 255] = np.nan
@@ -151,6 +155,9 @@ def check_result(
     assert got.dtype in (np.float32, np.float16, ml_dtypes.bfloat16)
     multiplier = float(np.float32(alpha))
     k = sa.shape[1] * (16 if preset == "nvfp4" else 32)
+    # Bound accumulation error by K times FP32 epsilon times the sum of absolute products.
+    error_scale = abs(multiplier) * k * float(np.finfo(np.float32).eps)
+
     # Tile both row dimensions so neither full decoded operands nor full
     # reference products are required for benchmark-sized inputs.
     panel_width = max(k // 8, 1024)
@@ -165,7 +172,7 @@ def check_result(
                 expected *= multiplier
                 np.abs(right, out=right)
                 bound = abs_left @ right.T
-                bound *= abs(multiplier) * k * 2**-23
+                bound *= error_scale
                 bound[~np.isfinite(expected)] = 0
                 if got.dtype == np.float32:
                     valid = np.abs(actual - expected) <= bound
