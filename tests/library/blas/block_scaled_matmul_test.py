@@ -243,28 +243,23 @@ def test_frontend_widen_and_round_once() -> None:
             np.testing.assert_array_equal(output.view(np.uint16), rounded.view(np.uint16))
 
 
-# Maxima just above the largest finite code distinguish OCP shared exponents from ceil(log2(amax / max)).
-MX_CASES = (
-    ("mxfp8_e4m3", 480, 448, 1 / 8),
-    ("mxfp8_e5m2", 63488, 57344, 1 / 4),
-    ("mxfp6_e2m3", 7.875, 7.5, 1 / 8),
-    ("mxfp6_e3m2", 31, 28, 1 / 4),
-    ("mxfp4", 7, 6, 1 / 2),
-)
-
-
-@pytest.mark.parametrize("preset,peak,limit,step", MX_CASES)
-def test_mx_quantization(preset: str, peak: float, limit: float, step: float) -> None:
+@pytest.mark.parametrize("preset", [preset for preset in PRESETS if preset != "nvfp4"])
+def test_mx_quantization(preset: str) -> None:
     """Check saturation, ties to even, a zero block and the smallest allowed shared exponent."""
-    x = np.zeros((1, 96), np.float32)
+    fmt = FORMATS[preset]
+    info = ml_dtypes.finfo(getattr(ml_dtypes, fmt.element))
+    limit, step = float(info.max), float(info.eps)
+    # Stay below the next power of two: OCP keeps the shared exponent and saturates.
+    peak = (limit + 2 ** int(np.frexp(limit)[1])) / 2
+    x = np.zeros((1, 3 * fmt.block_size), np.float32)
     x[0, :4] = [4 * peak, -4 * peak, 4 + 2 * step, 4 + 6 * step]
-    x[0, 64] = np.finfo(np.float32).tiny / 8
+    x[0, 2 * fmt.block_size] = np.finfo(np.float32).tiny / 8
     codes, scales, factor = quantize(x, preset)
     np.testing.assert_array_equal(scales, [[129, 127, 0]])
     assert factor == 1
     y = decode(codes, scales, preset)
     np.testing.assert_array_equal(y[0, :4], [4 * limit, -4 * limit, 4, 4 + 8 * step])
-    assert not y[0, 32:64].any()
+    assert not y[0, fmt.block_size : 2 * fmt.block_size].any()
 
 
 def test_nvfp4_quantization() -> None:
@@ -294,10 +289,9 @@ def test_reject_noncontiguous(name: str, inner_stride: int) -> None:
         node.validate(sdfg, state)
 
 
-INVALID_TYPES = (("a", dace.float8_e4m3fn), ("b", dace.float32), ("sa", dace.float8_e4m3fn), ("c", dace.float64))
-
-
-@pytest.mark.parametrize("name,dtype", INVALID_TYPES)
+@pytest.mark.parametrize(
+    "name,dtype", [("a", dace.float8_e4m3fn), ("b", dace.float32), ("sa", dace.float8_e4m3fn), ("c", dace.float64)]
+)
 def test_reject_container(name: str, dtype: dace.dtypes.typeclass) -> None:
     """Reject wrong element, scale and output types before generating code."""
     sdfg = make_sdfg("mxfp8_e5m2", 3, 4, 64)
@@ -349,22 +343,4 @@ def test_reject_ineligible_widening(preset: str) -> None:
 
 
 if __name__ == "__main__":
-    test_small_format_tables()
-    for preset in PRESETS:
-        test_pure_and_alternate_representation(preset)
-    test_ue8m0_extremes()
-    test_frontend_widen_and_round_once()
-    for case in MX_CASES:
-        test_mx_quantization(*case)
-    test_nvfp4_quantization()
-    for name in (*INPUTS.values(), "c"):
-        for stride in (1, 2):
-            test_reject_noncontiguous(name, stride)
-    for name, dtype in INVALID_TYPES:
-        test_reject_container(name, dtype)
-    for connector in ("_a_scale", "_b", "_b_scale", "_c"):
-        for axis in (0, 1):
-            test_reject_mismatched_extent(connector, axis)
-    test_reject_invalid_block_or_layout()
-    for preset in (*FP8, "nvfp4"):
-        test_reject_ineligible_widening(preset)
+    raise SystemExit(pytest.main([__file__]))

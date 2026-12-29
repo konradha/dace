@@ -46,9 +46,10 @@ def quantize(x: np.ndarray, preset: str, low_first: bool = True) -> tuple[np.nda
     factor = np.float32(1)
     if nv:
         # Map the tensor maximum to the largest E2M1 value times the largest UE4M3 scale.
+        scale_limit = float(ml_dtypes.finfo(ml_dtypes.float8_e4m3fn).max)
         peak = max(float(x.max(initial=0)), -float(x.min(initial=0)))
         if peak:
-            factor = np.float32(max(peak / (6 * 448), float(np.finfo(np.float32).smallest_subnormal)))
+            factor = np.float32(max(peak / (limit * scale_limit), float(np.finfo(np.float32).smallest_subnormal)))
     else:
         limit_exponent = np.frexp(limit)[1]
 
@@ -59,7 +60,7 @@ def quantize(x: np.ndarray, preset: str, low_first: bool = True) -> tuple[np.nda
             raise ValueError("quantization requires finite FP32 values")
         if nv:
             # Quantize the local scale first, then use its *stored* value to normalize.
-            local = np.minimum(maxima / (6 * factor), 448).astype(ml_dtypes.float8_e4m3fn)
+            local = np.minimum(maxima / (limit * factor), scale_limit).astype(ml_dtypes.float8_e4m3fn)
             scales[part] = local.view(np.uint8)
             divisors = local.astype(np.float32)[..., None] * factor
             scaled = np.zeros_like(values)
