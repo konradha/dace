@@ -328,6 +328,7 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
         from dace.codegen.targets.cpp import mangle_dace_state_struct_name  # Avoid circular import
 
         fname = sdfg.name
+        sdfg_state_name = mangle_dace_state_struct_name(sdfg)
         params = sdfg.signature(arglist=self.arglist)
         paramnames = sdfg.signature(False, for_call=True, arglist=self.arglist)
         initparams = sdfg.init_signature(free_symbols=self.free_symbols(sdfg))
@@ -361,18 +362,16 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
         gpu_drain_call = ""
         # getattr: a user-registered code generator need not define target_name.
         if any(getattr(target, "target_name", None) == "cuda" for target in self._dispatcher.used_targets):
-            gpu_drain_decl = (
-                f"DACE_EXPORTED void __dace_gpu_drain_error({mangle_dace_state_struct_name(fname)} *__state);\n"
-            )
+            gpu_drain_decl = f"DACE_EXPORTED void __dace_gpu_drain_error({sdfg_state_name} *__state);\n"
             gpu_drain_call = "    __dace_gpu_drain_error(__state);\n"
 
         program_call = f"__program_{fname}_internal(__state{paramnames_comma});"
         if self._catch_exceptions:
-            # Keep the exported void ABI. The message belongs to this state and remains valid
-            # after the exception is destroyed. Even an empty what() must report a failure.
+            # Keep __program void. Copy what() into the state before the exception goes out of scope.
+            # Only nullptr means success, and the next invocation resets the flag, not the query.
             callsite_stream.write(
                 f"""
-DACE_EXPORTED const char *__dace_native_error({mangle_dace_state_struct_name(fname)} *__state)
+DACE_EXPORTED const char *__dace_native_error({sdfg_state_name} *__state)
 {{
     return __state->__dace_has_error ? __state->__dace_error_message.c_str() : nullptr;
 }}""",
@@ -388,7 +387,7 @@ DACE_EXPORTED const char *__dace_native_error({mangle_dace_state_struct_name(fna
 
         callsite_stream.write(
             f"""
-{gpu_drain_decl}DACE_EXPORTED void __program_{fname}({mangle_dace_state_struct_name(fname)} *__state{params_comma})
+{gpu_drain_decl}DACE_EXPORTED void __program_{fname}({sdfg_state_name} *__state{params_comma})
 {{
 {gpu_drain_call}    {program_call}
 }}""",
@@ -398,18 +397,18 @@ DACE_EXPORTED const char *__dace_native_error({mangle_dace_state_struct_name(fna
         for target in self._dispatcher.used_targets:
             if target.has_initializer:
                 callsite_stream.write(
-                    f"DACE_EXPORTED int __dace_init_{target.target_name}({mangle_dace_state_struct_name(sdfg)} *__state{initparams_comma});\n",
+                    f"DACE_EXPORTED int __dace_init_{target.target_name}({sdfg_state_name} *__state{initparams_comma});\n",
                     sdfg,
                 )
             if target.has_finalizer:
                 callsite_stream.write(
-                    f"DACE_EXPORTED int __dace_exit_{target.target_name}({mangle_dace_state_struct_name(sdfg)} *__state);\n",
+                    f"DACE_EXPORTED int __dace_exit_{target.target_name}({sdfg_state_name} *__state);\n",
                     sdfg,
                 )
 
         callsite_stream.write(
             f"""
-DACE_EXPORTED {mangle_dace_state_struct_name(sdfg)} *__dace_init_{sdfg.name}({initparams})
+DACE_EXPORTED {sdfg_state_name} *__dace_init_{sdfg.name}({initparams})
 {{""",
             sdfg,
         )
@@ -422,7 +421,7 @@ DACE_EXPORTED {mangle_dace_state_struct_name(sdfg)} *__dace_init_{sdfg.name}({in
         callsite_stream.write(
             f"""
     int __result = 0;
-    {mangle_dace_state_struct_name(sdfg)} *__state = new {mangle_dace_state_struct_name(sdfg)}();""",
+    {sdfg_state_name} *__state = new {sdfg_state_name}();""",
             sdfg,
         )
 
@@ -476,7 +475,7 @@ DACE_EXPORTED {mangle_dace_state_struct_name(sdfg)} *__dace_init_{sdfg.name}({in
     return __state;
 }}
 
-DACE_EXPORTED int __dace_exit_{sdfg.name}({mangle_dace_state_struct_name(sdfg)} *__state)
+DACE_EXPORTED int __dace_exit_{sdfg.name}({sdfg_state_name} *__state)
 {{
 """,
             sdfg,
@@ -697,12 +696,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             if not member.startswith("__state->"):
                 continue
             try:
-                defined_type, ctype = self._dispatcher.defined_vars.get(member, is_global=True)
+                defined_type, dtype = self._dispatcher.defined_vars.get(member, is_global=True)
             except KeyError:  # Not allocated by the CPU code generator
                 continue
             local = "__p" + member[len("__state->") :]
-            callsite_stream.write(f"{ctype} const {local} = {member};", sdfg)
-            self._dispatcher.defined_vars.add_global(local, defined_type, ctype)
+            callsite_stream.write(f"{dtype.as_arg(f'const {local}')} = {member};", sdfg)
+            self._dispatcher.defined_vars.add_global(local, defined_type, dtype)
             pointers[(sdfg, name)] = local
         return pointers
 
@@ -762,29 +761,34 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         code_instances: dict[int, dict[str, list[tuple[SDFGState, nodes.Node]]]] = {}
         dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] = {}
         for sdfg in top_sdfg.all_sdfgs_recursive():
-            shared_transients[sdfg.cfg_id] = sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
+            # A structure is allocated together with its members, so using a member is a use of the structure
+            shared_transients[sdfg.cfg_id] = {
+                name.split(".")[0] for name in sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
+            }
             fsyms[sdfg.cfg_id] = self.symbols_and_constants(sdfg)
 
             #############################################
             # Look for all states in which a scope-allocated array is used in
             instances: dict[str, list[tuple[SDFGState, nodes.AccessNode]]] = collections.defaultdict(list)
             code_uses: dict[str, list[tuple[SDFGState, nodes.Node]]] = collections.defaultdict(list)
-            array_names = sdfg.arrays.keys()  # set(k for k, v in sdfg.arrays.items() if v.lifetime.is_automatic)
+            array_names = set(sdfg.arrays.keys())
             # A use with no access node of its own is stood in for by an access node that is in no state; a view's
             # pointer comes from its viewed edge, so a view is never stood in for
             standin_names = {n for n in array_names if not isinstance(sdfg.arrays[n], data.View)}
             # Iterate topologically to get state-order
             for state in cfg_analysis.blockorder_topological_sort(sdfg, ignore_nonstate_blocks=True):
                 for node in state.data_nodes():
-                    if node.data not in array_names:
-                        continue
-                    instances[node.data].append((state, node))
+                    if node.data in sdfg.arrays and node.data != node.root_data:
+                        if node.root_data in standin_names:
+                            instances[node.root_data].append((state, nodes.AccessNode(node.root_data)))
+                    elif node.data in array_names:
+                        instances[node.data].append((state, node))
 
                 # A code node may name a container in its code alone (no connector, memlet or access node)
                 for node in state.nodes():
                     if not isinstance(node, nodes.CodeNode):
                         continue
-                    for used in node.free_symbols & standin_names:
+                    for used in sorted({name.split(".")[0] for name in node.free_symbols & standin_names}):
                         instances[used].append((state, nodes.AccessNode(used)))
                         code_uses[used].append((state, node))
 
@@ -792,7 +796,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 edge_fsyms: set[str] = set()
                 for e in state.parent_graph.all_edges(state):
                     edge_fsyms |= e.data.free_symbols
-                for edge_array in edge_fsyms & standin_names:
+                for edge_array in sorted({name.split(".")[0] for name in edge_fsyms & standin_names}):
                     instances[edge_array].append((state, nodes.AccessNode(edge_array)))
             #############################################
 
@@ -803,19 +807,17 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         control_flow_symbols: dict[int, set[str]] = {}
         root_data_accesses: dict[int, dict[str, dict[SDFGState, list[nodes.AccessNode]]]] = {}
 
-        for sdfg, name, desc in top_sdfg.arrays_recursive(include_nested_data=True):
+        for sdfg, name, desc in top_sdfg.arrays_recursive():
             if isinstance(desc, data.DistributedDescriptor):
                 self._dispatcher.defined_vars.add_global(
-                    f"__state->{name}", disp.DefinedType.Scalar, desc.state_field_dtype.ctype
+                    f"__state->{name}", disp.DefinedType.Scalar, desc.state_field_dtype
                 )
                 self.where_allocated[(sdfg, name)] = top_sdfg
                 continue
-            # NOTE: Assuming here that all Structure members share transient/storage/lifetime properties.
-            # TODO: Study what is needed in the DaCe stack to ensure this assumption is correct.
-            top_desc = sdfg.arrays[name.split(".")[0]]
-            top_transient = top_desc.transient
-            top_storage = top_desc.storage
-            top_lifetime = top_desc.lifetime
+            # NOTE: The members of structures are allocated with the structure, regardless of their own properties.
+            top_transient = desc.transient
+            top_storage = desc.storage
+            top_lifetime = desc.lifetime
             if top_lifetime.is_region and top_lifetime.levels_up != -1 and not isinstance(desc, data.Array):
                 # Only arrays can be declared and allocated at different locations
                 warn_adjusted_lifetime(name, desc, "only arrays can be allocated within the regions of an SDFG")
@@ -903,7 +905,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         cf_syms |= self.free_symbols(isedge.data)
                     for cfg in sdfg.all_control_flow_regions():
                         cf_syms |= cfg.used_symbols(all_symbols=True, with_contents=False)
-                    control_flow_symbols[sdfg.cfg_id] = cf_syms
+                    control_flow_symbols[sdfg.cfg_id] = {str(sym).split(".")[0] for sym in cf_syms}
                     accesses: dict[str, dict[SDFGState, list[nodes.AccessNode]]] = collections.defaultdict(dict)
                     for state in sdfg.states():
                         for node in state.nodes():
@@ -1267,9 +1269,11 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         # Define constants as top-level-allocated
         for cname, (ctype, _) in sdfg.constants_prop.items():
             if isinstance(ctype, data.Array):
-                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Pointer, ctype.dtype.ctype)
+                self.dispatcher.defined_vars.add(
+                    cname, disp.DefinedType.Pointer, dtypes.pointer(ctype.dtype), read_only=True
+                )
             else:
-                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Scalar, ctype.dtype.ctype)
+                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Scalar, ctype.dtype, read_only=True)
 
         # Allocate inter-state variables
         global_symbols = copy.deepcopy(sdfg.symbols)

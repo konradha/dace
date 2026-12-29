@@ -246,14 +246,14 @@ class CompiledSDFG:
         self._exit = lib.get_symbol(f"__dace_exit_{sdfg.name}")
         self._exit.restype = ctypes.c_int
         self._cfunc = lib.get_symbol(f"__program_{sdfg.name}")
+
+        # Profiling hooks call _cfunc directly, so check each invocation here rather than in fast_call.
         native_error = self.get_exported_function("__dace_native_error", restype=ctypes.c_char_p)
         if native_error is not None:
-            # Check every invocation, including repetitions made by profiling hooks. Libraries
-            # without an opted-in environment keep their normal ctypes call path.
-            def check_native_error(result: None, func: Callable[..., None], args: tuple[Any, ...]) -> None:
-                """Report the exception recorded by this invocation's state handle."""
-                message = native_error(args[0])
-                if message is not None:
+
+            def check_native_error(_result: None, _func: Callable[..., None], args: tuple[Any, ...]) -> None:
+                message = native_error(args[0])  # The state handle passed to __program.
+                if message is not None:  # An empty what() is still an error.
                     raise _NativeError(message.decode(errors="surrogateescape"))
 
             self._cfunc.restype = None
@@ -484,8 +484,7 @@ class CompiledSDFG:
         return self._libhandle
 
     def finalize(self):
-        # ``fast_call`` unloads the library when a call fails, which leaves every cached function
-        # pointer dangling, so an uninitialized handle must never be called through.
+        # If ``fast_call`` unloaded the library after a failure, the cached function pointers are dangling.
         if self._exit is not None and self._initialized is True:
             res: int = self._exit(self._libhandle)
             self._initialized = False
@@ -641,7 +640,7 @@ with open(r"{temp_path}", "wb") as f:
                     )
             return
         except _NativeError:
-            # The next call can reuse the initialized state and will reset the error.
+            # Keep the state alive. Unlike a pending GPU error, this exception belongs to just this call.
             raise
         except (RuntimeError, TypeError, UnboundLocalError, KeyError, cgx.DuplicateDLLError, ReferenceError):
             self._lib.unload()

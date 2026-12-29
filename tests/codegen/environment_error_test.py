@@ -26,8 +26,8 @@ class ThrowingEnvironment:
     catch_exceptions = True
 
 
-def test_environment_exception_recovery() -> None:
-    """Both call paths must preserve the native diagnostic and allow the next call to succeed."""
+def _checked_double() -> dace.SDFG:
+    """Double positive inputs and throw with a diagnostic for negative inputs or an empty message for zero."""
     sdfg = dace.SDFG("environment_exception_recovery")
     sdfg.add_array("X", [1], dace.int32)
     sdfg.add_array("Y", [1], dace.int32)
@@ -46,31 +46,37 @@ def test_environment_exception_recovery() -> None:
     tasklet.environments = {ThrowingEnvironment.full_class_path()}
     state.add_edge(state.add_read("X"), None, tasklet, "x", dace.Memlet("X[0]"))
     state.add_edge(tasklet, "y", state.add_write("Y"), None, dace.Memlet("Y[0]"))
+    return sdfg
 
-    compiled = sdfg.compile()
+
+def test_environment_exception_recovery() -> None:
+    """Both call paths must preserve the native diagnostic and allow the next call to succeed."""
+    csdfg = _checked_double().compile()
     x = np.array([-7], dtype=np.int32)
     y = np.zeros(1, dtype=np.int32)
-    with pytest.raises(RuntimeError) as error:
-        compiled(X=x, Y=y)
-    assert str(error.value) == "checked_double: unsupported input -7"
+
+    with pytest.raises(RuntimeError, match=rf"\Achecked_double: unsupported input {x[0]}\Z"):
+        csdfg(X=x, Y=y)
+
     x[0] = 3
-    compiled(X=x, Y=y)
+    csdfg(X=x, Y=y)
     assert y[0] == 6
 
-    args = compiled.construct_arguments(X=x, Y=y)
+    callargs, initargs = csdfg.construct_arguments(X=x, Y=y)
     x[0] = -12
-    with pytest.raises(RuntimeError) as error:
-        compiled.fast_call(*args)
-    assert str(error.value) == "checked_double: unsupported input -12"
+    with pytest.raises(RuntimeError, match=rf"\Achecked_double: unsupported input {x[0]}\Z"):
+        csdfg.fast_call(callargs, initargs)
+
+    # An empty message must replace the previous diagnostic, not signal success.
     x[0] = 0
-    with pytest.raises(RuntimeError) as error:
-        compiled.fast_call(*args)
-    assert str(error.value) == ""
+    with pytest.raises(RuntimeError, match=r"\A\Z"):
+        csdfg.fast_call(callargs, initargs)
+
     x[0] = 8
-    compiled.fast_call(*args)
+    csdfg.fast_call(callargs, initargs)
     assert y[0] == 16
-    compiled.finalize()
+    csdfg.finalize()
 
 
 if __name__ == "__main__":
-    test_environment_exception_recovery()
+    raise SystemExit(pytest.main([__file__]))

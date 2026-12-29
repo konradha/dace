@@ -26,10 +26,10 @@ class cuBLASLt:
 
     @staticmethod
     def handle_setup_code(node: "dace.sdfg.nodes.LibraryNode") -> str:
-        """Reject explicit GPU selection. The runtime binds handles to the current device and stream."""
+        """Reject explicit GPU selection. The tasklet passes its stream directly to ``matmul``."""
         return dace.library.reject_gpu_location(node)
 
     @staticmethod
     def is_installed() -> bool:
-        """Check library availability, not algorithm support for a particular device or shape."""
+        """Look for cuBLASLt on Unix or Windows. Device support is checked at the call."""
         return any(ctypes.util.find_library(name) for name in ("cublasLt", "cublasLt64_13", "cublasLt64_12"))

@@ -44,9 +44,12 @@ setting:
 Block-scaled matrix multiplication on CPU
 ------------------------------------------
 
-Inside a DaCe program, use ``blas.block_scaled_matmul`` with **already quantized** inputs. It overwrites
-``c`` with ``alpha * (A @ B.T)``, where ``A`` and ``B`` denote the decoded, scaled matrices. Store **B as
-[N, K]**, not [K, N]. For example, with 64 logical elements per row, MXFP4 needs 32 bytes and two scales per row:
+Use ``blas.block_scaled_matmul`` inside a DaCe program to multiply two **already quantized** matrices.
+The function overwrites ``c`` with ``alpha * (A @ B.T)``, where ``A`` and ``B`` are the decoded, scaled
+matrices. Store both operands by row: ``A`` has shape ``[M, K]`` and ``B`` has shape ``[N, K]``, not ``[K, N]``.
+
+For example, the following program multiplies three rows of ``A`` by five rows of ``B``. Each row has
+64 elements, which take 32 bytes and two scale bytes in MXFP4:
 
 .. code-block:: python
 
@@ -60,20 +63,24 @@ Inside a DaCe program, use ``blas.block_scaled_matmul`` with **already quantized
         blas.block_scaled_matmul(a, a_scale, b, b_scale, c, preset='mxfp4')
 
 Use the same preset for both operands. All arrays must be contiguous and row-major, without row padding.
-For an operand with R rows (M for A, N for B), use the following element storage:
+For an operand with ``R`` rows (``M`` for ``A``, ``N`` for ``B``), store the elements as follows:
 
-* ``mxfp8_e4m3`` and ``mxfp8_e5m2``: [R, K] of ``float8_e4m3fn`` and ``float8_e5m2``, respectively,
+* ``mxfp8_e4m3`` and ``mxfp8_e5m2``: ``[R, K]`` of ``float8_e4m3fn`` and ``float8_e5m2``, respectively,
   or the corresponding raw ``uint8`` codes.
-* ``mxfp6_e2m3`` and ``mxfp6_e3m2``: [R, K] of ``uint8``, one code in the low six bits of each byte.
-* ``mxfp4`` and ``nvfp4``: [R, K/2] of ``uint8``, two E2M1 codes per byte. The even-indexed element
-  occupies the low nibble by default. Set ``fp4_low_nibble_first=False`` for high nibble first on both inputs.
+* ``mxfp6_e2m3`` and ``mxfp6_e3m2``: ``[R, K]`` of ``uint8``, one code in the low six bits of each byte.
+* ``mxfp4`` and ``nvfp4``: ``[R, K/2]`` of ``uint8``, two E2M1 codes per byte. The even-indexed element
+  occupies the low nibble by default. Set ``fp4_low_nibble_first=False`` to put it in the high nibble
+  for both inputs.
 
-Use plain scales, one per consecutive block along K. K must be a multiple of the block size.
-All MX presets use [R, K/32] of ``uint8`` E8M0 codes: code :math:`x` means :math:`2^{x-127}` (even for
-code zero), except that 255 means NaN. ``nvfp4`` uses [R, K/16] of ``float8_e4m3fn`` or raw ``uint8``
-UE4M3 codes; the sign bit is ignored. Pass the product of the two NVFP4 tensor scales as ``alpha``.
-This single real scalar defaults to 1 and is applied in FP32. There is no ``beta`` or input C.
-Supply a separate [M, N] output of type ``float32``, ``bfloat16`` or ``float16`` that does not overlap any input.
+Store one scale per consecutive block along ``K``. Each row must contain a whole number of blocks:
+
+* All MX presets use blocks of 32 elements. Supply ``[R, K/32]`` arrays of ``uint8`` E8M0 codes.
+  Codes :math:`x` from 0 to 254 represent :math:`2^{x-127}`; 255 represents NaN.
+* ``nvfp4`` uses blocks of 16 elements. Supply ``[R, K/16]`` arrays of ``float8_e4m3fn`` or raw ``uint8``
+  UE4M3 codes. DaCe ignores the sign bit. Pass the product of the two tensor scales as ``alpha``.
+
+DaCe applies the real scalar ``alpha`` (default 1) in FP32. There is no ``beta`` or input ``C``.
+Supply a separate ``[M, N]`` output of type ``float32``, ``bfloat16`` or ``float16`` that does not overlap any input.
 
 Set the ``implementation`` of the resulting ``blas.BlockScaledMatMul`` node before expansion:
 
@@ -90,11 +97,10 @@ the output type. A finite mathematical result alone does not rule out intermedia
 Block-scaled matrix multiplication on CUDA
 -------------------------------------------
 
-Select ``cuBLASLt`` (also ``cuBLAS``) for a block-scaling capable NVIDIA GPU and toolkit. MXFP8 and
-NVFP4 go directly to cuBLASLt. Both MXFP6 presets and MXFP4 use the exact E4M3 widening described
-above, followed by cuBLASLt. To require native MXFP4, set ``native_mxfp4=True``; this requires compute
-capability 10.7 and library support. E5M2 times E5M2 is not a documented cuBLASLt combination. If the
-library cannot run a product, DaCe reports an error instead of changing its precision or implementation.
+Select ``cuBLASLt`` (or its alias ``cuBLAS``) on an NVIDIA GPU with compute capability 10.0 or later
+and CUDA and cuBLAS 12.8 or later. DaCe passes MXFP8 and NVFP4 directly to cuBLASLt. For both MXFP6
+presets and MXFP4, DaCe first widens the operands to E4M3 as described above. To use native MXFP4
+instead, set ``native_mxfp4=True``. This requires compute capability 10.7 and cuBLAS 13.11 or later.
 
 Keep ``alpha`` on the host. DaCe stages host matrices on the GPU and copies a host result back; use
 ``GPU_Global`` arrays to avoid these transfers. The device pointers passed to cuBLASLt and the row
