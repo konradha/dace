@@ -187,6 +187,7 @@ class BlockScaledMatMul(nodes.LibraryNode):
         "widen": ExpandBlockScaledMatMulWiden,
         "dequant": ExpandBlockScaledMatMulDequant,
     }
+    # Dequant can stage host matrices for GPU BLAS while reading alpha on the host.
     bridges_storage = True
     default_implementation = None
     matrix_connectors = ("_a", "_a_scale", "_b", "_b_scale", "_c")

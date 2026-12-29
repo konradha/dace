@@ -127,7 +127,7 @@ class SetFastImplementations(ppl.Pass):
         return visited or None
 
     def _set_implementation(self, node: nodes.LibraryNode, state: SDFGState, priority: list[str]):
-        # The requested route determines how block-scaled data reaches BLAS, not just which BLAS runs.
+        # An explicit block-scaled implementation also selects how to decode the operands.
         if isinstance(node, BlockScaledMatMul) and node.implementation is not None:
             return
 

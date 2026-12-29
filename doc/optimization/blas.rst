@@ -89,9 +89,9 @@ Set the ``implementation`` of the resulting ``blas.BlockScaledMatMul`` node befo
 * ``widen`` is available only for ``mxfp4`` and the two MXFP6 presets. It converts both operands exactly
   to E4M3 before calling ``pure``, preserving scales and ``alpha``. The conversion adds a pass over each
   operand and temporary storage of one byte per logical element, twice the packed FP4 size.
-* ``dequant`` supports all six presets with plain scales. Two maps decode and scale A and B in FP32.
-  An ordinary FP32 ``Gemm`` then multiplies A by the transpose of B. A final map applies ``alpha`` in
-  FP32 and converts to the output type when needed.
+* ``dequant`` supports all six presets with plain scales on CPU and GPU. Two maps decode and scale
+  the rows of A and B in FP32. An FP32 ``Gemm`` computes ``A @ B.T``. If needed, a final map
+  applies ``alpha`` in FP32 and converts the result to the output type.
 
 For predictable rounding error, use finite inputs and keep nonzero intermediate results (including scaled
 block sums and the final multiplication by ``alpha``) in the normal FP32 range and the result in range for
@@ -100,20 +100,24 @@ the output type. A finite mathematical result alone does not rule out intermedia
 Using ``dequant`` on CPU and GPU
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Set ``node.implementation = 'dequant'`` before applying automatic optimizations. On CPU the inner
-``Gemm`` follows the usual BLAS default (``pure`` needs no external BLAS). With a ``GPU_Device``
-schedule or any matrix in ``GPU_Global`` storage, decoding and the final map run on the GPU and
-``Gemm`` uses cuBLAS or hipBLAS. This does not require hardware support for block scaling. Supply a
-runtime ``alpha`` as a host scalar. Host matrices are staged on the device as needed; use device
-arrays to avoid transfers. The operation must be called from outside GPU kernels.
+Set ``node.implementation = 'dequant'`` before applying automatic optimizations. Automatic BLAS
+selection preserves this choice. You do not need hardware support for block scaling.
 
-The decoded operands require :math:`4(M+N)K` extra bytes, eight times the packed FP4 element storage
-or four times byte-per-element storage, excluding scales. A ``float16`` or ``bfloat16`` result also
-requires an FP32 product buffer of :math:`4MN` bytes. The two decode maps are separate from ``Gemm``
-so that constant weights can be decoded outside a loop.
+* On CPU, the inner ``Gemm`` uses the usual BLAS default. The ``pure`` implementation needs no
+  external BLAS.
+* Set the node's schedule to ``GPU_Device`` or place any matrix in ``GPU_Global`` storage to run
+  the maps on the GPU and use cuBLAS or hipBLAS for ``Gemm``. Call the operation from outside GPU
+  kernels and pass a runtime ``alpha`` as a host scalar. DaCe copies host matrices to or from the
+  device as needed. Use device arrays to avoid these transfers.
 
-With gradual underflow, decoding **every finite element** of a given MX format times an E8M0 scale
-:math:`2^e` is exact in FP32 for the following inclusive exponent ranges:
+The decoded operands need :math:`4(M+N)K` extra bytes, eight times the packed FP4 storage or four
+times the storage for byte-sized elements, excluding scales. For a ``float32`` output, ``Gemm``
+writes directly to the result. A ``float16`` or ``bfloat16`` output needs another :math:`4MN` bytes
+for the FP32 product. The separate decode maps let you move the decoding of constant weights
+outside a loop.
+
+With gradual underflow, multiplying any finite MX element by its E8M0 scale :math:`2^e` is exact
+in FP32 for the following inclusive ranges of :math:`e`:
 
 * ``mxfp4`` and ``mxfp6_e2m3``: -127 to 125.
 * ``mxfp6_e3m2``: -127 to 123.

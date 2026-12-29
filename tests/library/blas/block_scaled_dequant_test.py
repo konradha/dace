@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Conformance of the explicit FP32 decode + GEMM route, independent of native block-scaled BLAS support."""
+"""Block-scaled products through FP32 GEMM, without native block-scaled BLAS support."""
 
 import numpy as np
 import pytest
@@ -10,31 +10,41 @@ import dace
 from dace.codegen import common
 from dace.libraries.blas import BlockScaledMatMul, Gemm
 from dace.libraries.blas.blas_helpers import connect_scale
+from dace.libraries.blas.block_formats import FORMATS
 from dace.transformation.auto import auto_optimize
 
-M, N, K = 7, 11, 96
-OUTPUTS = {"mxfp4": dace.float16, "mxfp6_e2m3": dace.bfloat16}
+# Rectangular products spanning three MX blocks or six NVFP4 blocks per row.
+M, N, K = 7, 11, 3 * FORMATS["mxfp4"].block_size
 
 
 def _expand(node: BlockScaledMatMul, state: dace.SDFGState, gpu: bool) -> None:
-    """Check the actual GEMM operands and expose the high-first unpacking for numerical inspection on the CPU."""
-    (output,) = (edge.dst for edge in state.out_edges(node))
+    """Check the FP32 GEMM and expose the decoded MXFP4 inputs on CPU."""
+    # Several products share the state. Follow this one's output to its expansion.
+    (write,) = state.out_edges(node)
     node.expand(state)
-    (nested,) = (edge.src for edge in state.in_edges(output))
+    (edge,) = state.in_edges(write.dst)
+    nested = edge.src
     ((gemm, compute),) = ((n, s) for n, s in nested.sdfg.all_nodes_recursive() if isinstance(n, Gemm))
-    assert not gemm.transA and gemm.transB
-    if gpu:
-        assert gemm.implementation == ("hipBLAS" if common.get_gpu_backend() == "hip" else "cuBLAS")
-        maps = [n for n, _ in nested.sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
-        assert len(maps) >= 2 and all(n.map.schedule == dace.ScheduleType.GPU_Device for n in maps)
-    (result,) = (compute.sdfg.arrays[e.data.data] for e in compute.out_edges(gemm))
+    assert not gemm.transA
+    assert gemm.transB
+    (result_edge,) = compute.out_edges(gemm)
+    result = compute.sdfg.arrays[result_edge.data.data]
     assert result.dtype == dace.float32
     if gpu:
         assert result.storage == dace.StorageType.GPU_Global
+        assert gemm.implementation == ("hipBLAS" if common.get_gpu_backend() == "hip" else "cuBLAS")
+        maps = [n for n, _ in nested.sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+        assert len(maps) >= 2  # Both operands must be decoded on the device.
+        for entry in maps:
+            assert entry.map.schedule == dace.ScheduleType.GPU_Device
+
     for connector, rows in (("_a", M), ("_b", N)):
-        (name,) = (e.data.data for e in compute.in_edges_by_connector(gemm, connector))
+        (edge,) = compute.in_edges_by_connector(gemm, connector)
+        name = edge.data.data
         desc = compute.sdfg.arrays[name]
-        assert desc.transient and desc.dtype == dace.float32 and tuple(desc.shape) == (rows, K)
+        assert desc.transient
+        assert desc.dtype == dace.float32
+        assert tuple(desc.shape) == (rows, K)
         if gpu:
             assert desc.storage == dace.StorageType.GPU_Global
         elif node.preset == "mxfp4":
@@ -47,7 +57,7 @@ def _expand(node: BlockScaledMatMul, state: dace.SDFGState, gpu: bool) -> None:
 
 
 def _run(gpu: bool) -> None:
-    """Compile all six rectangular products together; change both kinds of runtime scale without recompiling."""
+    """Compile all six presets once, then vary both the scalar and symbolic alpha."""
     sdfg = dace.SDFG("dequant_gpu" if gpu else "dequant_cpu")
     sdfg.add_scalar("multiplier", dace.float32)
     sdfg.add_symbol("gain", dace.float32)
@@ -57,14 +67,16 @@ def _run(gpu: bool) -> None:
     cases = {}
     alphas = {}
     powers = np.exp2(np.array([-20, 0, 20], np.float32))
+    outputs = {"mxfp4": dace.float16, "mxfp6_e2m3": dace.bfloat16}
     for preset in PRESETS:
         low_first = preset != "mxfp4"
         x = rng.standard_normal((M, K), dtype=np.float32)
         y = rng.standard_normal((N, K), dtype=np.float32)
         if preset != "nvfp4":
             # Opposing scale gradients keep the dot products in range even for the FP16 result.
-            x.reshape(M, 3, 32)[:] *= powers[:, None]
-            y.reshape(N, 3, 32)[:] *= powers[::-1, None]
+            block = FORMATS[preset].block_size
+            x.reshape(M, -1, block)[:] *= powers[:, None]
+            y.reshape(N, -1, block)[:] *= powers[::-1, None]
         a, sa, fa = quantize(x, preset, low_first)
         b, sb, fb = quantize(y, preset, low_first)
         if preset in FP8:
@@ -74,15 +86,17 @@ def _run(gpu: bool) -> None:
             sa[::2, ::2] |= 0x80  # UE4M3 ignores the sign bit, including in a typed container.
             sa = sa.view(dace.float8_e4m3fn.type).copy()
         elif preset == "mxfp4":
-            a[0, 0] = 0x21
+            a[0, 0] = 0x21  # Distinct codes for the high-nibble-first check.
         else:
             b[:, ::3] |= 0xC0  # FP6 consumes the low six bits.
-        c = np.full((M, N), np.nan, OUTPUTS.get(preset, dace.float32).type)
+
+        c = np.full((M, N), np.nan, outputs.get(preset, dace.float32).type)
         cases[preset] = (c, a, sa, b, sb)
-        for name, value in zip(("c", "a", "sa", "b", "sb"), cases[preset]):
+        for name, value in (("a", a), ("sa", sa), ("b", b), ("sb", sb), ("c", c)):
             key = f"{preset}_{name}"
             arguments[key] = value
             sdfg.add_array(key, value.shape, dace.dtype_to_typeclass(value.dtype.type))
+
         node = BlockScaledMatMul(preset, preset, fp4_low_nibble_first=low_first)
         node.implementation = "dequant"
         if gpu:
@@ -103,8 +117,9 @@ def _run(gpu: bool) -> None:
         arguments["decoded_b"] = np.empty((N, K), np.float32)
     compiled = sdfg.compile()
     for multiplier in (np.float32(1.1), np.float32(-0.75)):
-        alphas["mxfp6_e3m2"] = -multiplier
-        compiled(**arguments, multiplier=multiplier, gain=-multiplier)
+        gain = -multiplier
+        alphas["mxfp6_e3m2"] = gain
+        compiled(**arguments, multiplier=multiplier, gain=gain)
         for preset, (c, a, sa, b, sb) in cases.items():
             alpha = alphas.get(preset, multiplier)
             check_result(c, a, sa, b, sb, preset, alpha, low_first=preset != "mxfp4")
@@ -126,12 +141,12 @@ def test_dequant_gpu() -> None:
 
 @pytest.mark.parametrize("backend", ["cuda", "hip"])
 def test_dequant_gpu_codegen(backend: str) -> None:
-    """An explicit dequant on resident arrays survives auto-selection and emits the correct FP32 vendor call."""
-    with dace.config.temporary_config():
-        dace.config.Config.set("compiler", "cuda", "backend", value=backend)
-        dace.config.Config.set("compiler", "cuda", "cuda_arch", value="90")
-        dace.config.Config.set("compiler", "cuda", "hip_arch", value="gfx942")
-        dace.config.Config.set("compiler", "cuda", "chiplet_number", value=1)
+    """Auto-selection must keep dequant on device arrays and emit the backend's FP32 GEMM."""
+    with dace.config.temporary_config() as config:
+        config.set("compiler", "cuda", "backend", value=backend)
+        config.set("compiler", "cuda", "cuda_arch", value="90")
+        config.set("compiler", "cuda", "hip_arch", value="gfx942")
+        config.set("compiler", "cuda", "chiplet_number", value=1)
         common.get_gpu_backend.cache_clear()
         try:
             sdfg = make_sdfg("mxfp4", M, N, K, "dequant", dace.float16, storage=dace.StorageType.GPU_Global)
@@ -146,7 +161,8 @@ def test_dequant_gpu_codegen(backend: str) -> None:
             common.get_gpu_backend.cache_clear()
     assert "__global__" in code
     if backend == "cuda":
-        assert "cublasGemmEx(" in code and "CUBLAS_COMPUTE_32F_PEDANTIC" in code
+        assert "cublasGemmEx(" in code
+        assert "CUBLAS_COMPUTE_32F_PEDANTIC" in code
     else:
         assert "hipblasSgemm(" in code
 
@@ -161,8 +177,4 @@ def test_dequant_rejects_native_scales() -> None:
 
 
 if __name__ == "__main__":
-    test_dequant_rejects_native_scales()
-    test_dequant_cpu()
-    for backend in ("cuda", "hip"):
-        test_dequant_gpu_codegen(backend)
-    test_dequant_gpu()
+    raise SystemExit(pytest.main([__file__]))
