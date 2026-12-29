@@ -9,19 +9,11 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
-from dace.transformation.passes.cast_nested_sdfg_arguments import cast_node, retyped
-from dace.transformation.passes.insert_explicit_copies import _carry_write_ordering
+from dace.transformation.passes import cast_nested_sdfg_arguments, insert_explicit_copies
 
 
 def _scalar_copy(state: SDFGState, name: str, edge: MultiConnectorEdge[Memlet]) -> tuple[Memlet, Memlet]:
-    """Plan the two sides of a widening copy without modifying the original memlet.
-
-    :param state: State containing the copy.
-    :param name: Array at the root of the read tree.
-    :param edge: Innermost edge of the read.
-    :returns: The input and output memlets, one of which is the original edge's memlet.
-    """
+    """Check that the leaf copies one element of ``name`` into a scalar and return the cast's two memlets."""
     dst = edge.dst
     if not isinstance(dst, nodes.AccessNode):
         raise ValueError(f"Cannot narrow {name!r}: direct read by {type(dst).__name__} {dst}")
@@ -34,69 +26,55 @@ def _scalar_copy(state: SDFGState, name: str, edge: MultiConnectorEdge[Memlet]) 
     if any(other is not edge and not other.data.is_empty() for other in state.in_edges(dst)):
         raise ValueError(f"Cannot narrow {name!r}: competing writes to {dst.data!r}")
 
-    # The copy can name either endpoint. Resolving by name avoids initializing (and thus mutating)
-    # memlets during preflight. Keep the access policy on the side it describes.
     memlet = edge.data
     if memlet.data not in (name, dst.data) or memlet.dynamic or memlet.volume != 1:
         raise ValueError(f"Cannot narrow {name!r}: expected a static single-element read, got {memlet}")
-    other = dst.data if memlet.data == name else name
-    subset = memlet.other_subset or subsets.Range.from_array(arrays[other])
-    if any(not isinstance(s, subsets.Range) or s.num_elements_exact() != 1 for s in (memlet.subset, subset)):
-        raise ValueError(f"Cannot narrow {name!r}: expected a single-element subset, got {memlet}")
-    side = Memlet(data=other, subset=subset, debuginfo=memlet.debuginfo, allow_oob=memlet.allow_oob)
-    return (memlet, side) if memlet.data == name else (side, memlet)
+
+    # get_src_subset/get_dst_subset can initialize the memlet. Resolve its direction by name instead
+    # so a later rejection leaves it untouched, and keep its access policy on the named side.
+    other_name = dst.data if memlet.data == name else name
+    other_subset = memlet.other_subset or subsets.Range.from_array(arrays[other_name])
+    for subset in (memlet.subset, other_subset):
+        if not isinstance(subset, subsets.Range) or subset.num_elements_exact() != 1:
+            raise ValueError(f"Cannot narrow {name!r}: expected a single-element subset, got {memlet}")
+    other = Memlet(data=other_name, subset=other_subset, debuginfo=memlet.debuginfo, allow_oob=memlet.allow_oob)
+    return (memlet, other) if memlet.data == name else (other, memlet)
 
 
-def _reads(sdfg: SDFG, names: frozenset[str]) -> Iterator[tuple[SDFGState, MultiConnectorEdge[Memlet], Memlet, Memlet]]:
-    """Find every scalar read, rejecting uses with no safe widening point.
+def _read_edges(state: SDFGState, names: frozenset[str]) -> Iterator[tuple[str, MultiConnectorEdge[Memlet]]]:
+    """Yield the source array and leaf edge of every direct or map-scoped read in ``state``."""
+    for name in names & state.free_symbols:
+        raise ValueError(f"Cannot narrow {name!r}: used in an expression in state {state.label!r}")
 
-    :param sdfg: Graph owning the selected descriptors.
-    :param names: Arrays to narrow in this graph, not in unrelated nested scopes.
-    :yields: The state, leaf edge and proposed input and output memlets of each cast.
-    """
-    for region in sdfg.all_control_flow_regions():
-        for code in region.get_meta_codeblocks():
-            if code is None:
+    visited = set()
+    for node in state.data_nodes():
+        name = node.data
+        if name not in names:
+            continue
+        if node.setzero or node.has_writes(state):
+            raise ValueError(f"Cannot narrow {name!r}: written in state {state.label!r}")
+
+        for root in state.out_edges(node):
+            if root.data.is_empty():
                 continue
-            for name in names & code.get_free_symbols():
-                raise ValueError(f"Cannot narrow {name!r}: used in control-flow metadata of {region.label!r}")
-        for edge in region.edges():
-            for name in names & edge.data.used_symbols(union_lhs_symbols=True):
-                raise ValueError(f"Cannot narrow {name!r}: used on an interstate edge")
+            # A map connector can feed several consumers. Check every branch, not just one path.
+            for branch in state.memlet_tree(root).traverse_children(include_self=True):
+                edge = branch.edge
+                visited.add(edge)
+                if edge.data.wcr is not None:
+                    raise ValueError(f"Cannot narrow {name!r}: reduction on its read path")
+                if not branch.children:
+                    yield name, edge
+                elif not isinstance(edge.dst, nodes.MapEntry) or edge.data.data != name:
+                    raise ValueError(f"Cannot narrow {name!r}: unsupported scope boundary at {edge.dst}")
 
-    for state in sdfg.states():
-        for name in names & state.free_symbols:
-            raise ValueError(f"Cannot narrow {name!r}: used in an expression in state {state.label!r}")
-        visited = set()
-        for node in state.data_nodes():
-            name = node.data
-            if name not in names:
-                continue
-            if node.setzero or node.has_writes(state):
-                raise ValueError(f"Cannot narrow {name!r}: written in state {state.label!r}")
-            for root in state.out_edges(node):
-                if root.data.is_empty():
-                    continue
-                # A scope connector can fan out to both supported and unsupported consumers.
-                for branch in state.memlet_tree(root).traverse_children(include_self=True):
-                    edge = branch.edge
-                    visited.add(edge)
-                    if edge.data.wcr is not None:
-                        raise ValueError(f"Cannot narrow {name!r}: reduction on its read path")
-                    if branch.children:
-                        if not isinstance(edge.dst, nodes.MapEntry) or edge.data.data != name:
-                            raise ValueError(f"Cannot narrow {name!r}: unsupported scope boundary at {edge.dst}")
-                    else:
-                        inp, out = _scalar_copy(state, name, edge)
-                        yield state, edge, inp, out
-        # A code-to-code memlet can name storage without an AccessNode at either endpoint.
-        for edge in state.edges():
-            if edge.data.data in names and edge not in visited:
-                raise ValueError(f"Cannot narrow {edge.data.data!r}: unsupported data movement in {state.label!r}")
+    # A code-to-code memlet can name storage without an AccessNode at either endpoint.
+    for edge in state.edges():
+        if edge.data.data in names and edge not in visited:
+            raise ValueError(f"Cannot narrow {edge.data.data!r}: unsupported data movement in {state.label!r}")
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class NarrowReadOnlyStorage(ppl.Pass):
     """Store selected FP32/FP64 arrays in 16 bits, widening each element into its original scalar.
 
@@ -120,15 +98,13 @@ class NarrowReadOnlyStorage(ppl.Pass):
         self.target_type = target_type
 
     def modifies(self) -> ppl.Modifies:
-        """:returns: The descriptor and dataflow changes made by this pass."""
         return ppl.Modifies.Descriptors | ppl.Modifies.Nodes | ppl.Modifies.Memlets
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        """:returns: False; narrowing changes the argument types exactly once."""
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> set[str] | None:
-        """Preflight the entire selection before changing any descriptor or read.
+        """Narrow the selected arrays and widen each read at its original scalar copy.
 
         :param sdfg: Graph whose input storage to change.
         :param pipeline_results: Results of previous passes (unused).
@@ -139,6 +115,25 @@ class NarrowReadOnlyStorage(ppl.Pass):
             raise ValueError(f"Expected float16 or bfloat16 storage, got {self.target_type}")
         if not self.names:
             return None
+
+        reads = self._preflight(sdfg)
+        for name in self.names:
+            sdfg.arrays[name] = cast_nested_sdfg_arguments.retyped(sdfg.arrays[name], self.target_type)
+
+        for state, edge, in_memlet, out_memlet in reads:
+            label = f"widen_{in_memlet.data}_to_{out_memlet.data}"
+            cast = cast_nested_sdfg_arguments.cast_node(state, label)
+            state.remove_edge(edge)
+            # The other subset now belongs to the memlet on the opposite side of the cast.
+            edge.data.other_subset = None
+            state.add_node(cast)
+            state.add_edge(edge.src, edge.src_conn, cast, cast.INPUT_CONNECTOR_NAME, in_memlet)
+            state.add_edge(cast, cast.OUTPUT_CONNECTOR_NAME, edge.dst, None, out_memlet)
+            insert_explicit_copies._carry_write_ordering(state, edge.dst, cast)
+        return set(self.names)
+
+    def _preflight(self, sdfg: SDFG) -> list[tuple[SDFGState, MultiConnectorEdge[Memlet], Memlet, Memlet]]:
+        """Plan all casts against the original descriptors before changing any part of the SDFG."""
         for name in self.names:
             desc = sdfg.arrays.get(name)
             if desc is None:
@@ -150,15 +145,20 @@ class NarrowReadOnlyStorage(ppl.Pass):
             if name in sdfg.constants_prop or (sdfg.parent_sdfg is not None and not desc.transient):
                 raise ValueError(f"Cannot narrow {name!r}: constant or nested SDFG argument")
 
-        reads = list(_reads(sdfg, self.names))
-        for name in self.names:
-            sdfg.arrays[name] = retyped(sdfg.arrays[name], self.target_type)
-        for state, edge, inp, out in reads:
-            cast = cast_node(state, f"widen_{inp.data}_to_{out.data}")
-            state.remove_edge(edge)
-            edge.data.other_subset = None
-            state.add_node(cast)
-            state.add_edge(edge.src, edge.src_conn, cast, cast.INPUT_CONNECTOR_NAME, inp)
-            state.add_edge(cast, cast.OUTPUT_CONNECTOR_NAME, edge.dst, None, out)
-            _carry_write_ordering(state, edge.dst, cast)
-        return set(self.names)
+        # Control-flow expressions have no dataflow edge on which to insert a cast.
+        for region in sdfg.all_control_flow_regions():
+            for code in region.get_meta_codeblocks():
+                if code is None:
+                    continue
+                for name in self.names & code.get_free_symbols():
+                    raise ValueError(f"Cannot narrow {name!r}: used in control-flow metadata of {region.label!r}")
+            for edge in region.edges():
+                for name in self.names & edge.data.used_symbols(union_lhs_symbols=True):
+                    raise ValueError(f"Cannot narrow {name!r}: used on an interstate edge")
+
+        reads = []
+        for state in sdfg.states():
+            for name, edge in _read_edges(state, self.names):
+                in_memlet, out_memlet = _scalar_copy(state, name, edge)
+                reads.append((state, edge, in_memlet, out_memlet))
+        return reads
