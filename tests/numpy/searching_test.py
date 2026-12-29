@@ -1,9 +1,10 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
-import re
+import ast
 
 import numpy as np
 
 import dace
+from dace.sdfg import infer_types, type_inference
 
 N = 100
 
@@ -33,30 +34,31 @@ def test_numpy_where_and_select_weak_scalars() -> None:
             np.select([A > 1, A < -1], [A, -A]),
         )
 
-    A = np.linspace(-2, 2, N, dtype=np.float32)
-    expected = (
-        np.where(A > 0, A, 0.0),
-        np.where(A > 0, 0.0, A),
-        np.where(A > 0, A, 0),
-        np.where(A > 0, 0, A),
-        np.select([A > 1, A < -1], [A, -A]),
-    )
     sdfg = weak_scalars.to_sdfg(simplify=False)
-    for i in range(len(expected)):
-        assert sdfg.arrays[f"__return_{i}"].dtype == dace.float32
     for name, desc in sdfg.arrays.items():
         assert desc.dtype != dace.float64, name
 
     code = sdfg.generate_code()[0].clean_code
     assert "double" not in code and "float64" not in code
-    # Even without an explicit double cast, a bare 0.0 promotes the entire C++ conditional.
-    conditionals = [line for line in code.splitlines() if "?" in line]
-    assert conditionals
-    for line in conditionals:
-        assert not re.search(r"[?:]\s*\(*\s*0\.0\b", line), line
 
-    for result, reference in zip(sdfg(A=A), expected, strict=True):
-        np.testing.assert_array_equal(result, reference, strict=True)
+    # A bare 0.0 would widen the conditional even if the result were stored in float32.
+    infer_types.infer_connector_types(sdfg)
+    conditionals = [
+        (stmt.value, node)
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.Tasklet)
+        for stmt in node.code.code
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.IfExp)
+    ]
+    assert conditionals
+    for expr, tasklet in conditionals:
+        assert type_inference.infer_expr_type(expr, tasklet.in_connectors) == dace.float32, tasklet.code.as_string
+
+    A = np.linspace(-2, 2, N, dtype=np.float32)
+    expected = weak_scalars.f(A)
+    for i, (result, reference) in enumerate(zip(sdfg(A=A), expected, strict=True)):
+        assert sdfg.arrays[f"__return_{i}"].dtype == dace.float32
+        np.testing.assert_array_equal(result, reference, strict=True, err_msg=f"result {i}")
 
 
 def test_numpy_where_strong_float64_scalar() -> None:
@@ -68,10 +70,9 @@ def test_numpy_where_strong_float64_scalar() -> None:
 
     A = np.linspace(-2, 2, N, dtype=np.float32)
     fallback = np.float64(1 + 2**-40)
-    expected = np.where(A > 0, A, fallback)
     sdfg = strong_scalar.to_sdfg(simplify=False)
     assert sdfg.arrays["__return"].dtype == dace.float64
-    np.testing.assert_array_equal(sdfg(A=A, fallback=fallback), expected, strict=True)
+    np.testing.assert_array_equal(sdfg(A=A, fallback=fallback), strong_scalar.f(A, fallback), strict=True)
 
 
 def test_numpy_select():

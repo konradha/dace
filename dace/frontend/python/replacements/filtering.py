@@ -8,6 +8,7 @@ from numbers import Number
 
 from dace import SDFG, Memlet, SDFGState, data, nodes, subsets
 from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python.replacements.operators import _constant_code, result_type
 from dace.frontend.python.replacements.utils import ProgramVisitor, broadcast_together, cast_str
 
 
@@ -60,22 +61,14 @@ def _array_array_where(
     left_operand_node: nodes.AccessNode | None = None,
     right_operand_node: nodes.AccessNode | None = None,
 ):
-    from dace.frontend.python.replacements.operators import _constant_code, result_type
-
     if left_operand is None or right_operand is None:
         raise ValueError("numpy.where is only supported for the case where x and y are given")
 
     cond_arr = sdfg.arrays[cond_operand]
-    try:
-        left_arr = sdfg.arrays[left_operand]
-    except KeyError:
-        left_arr = None
-    try:
-        right_arr = sdfg.arrays[right_operand]
-    except KeyError:
-        right_arr = None
+    left_arr = sdfg.arrays[left_operand] if left_operand in sdfg.arrays else None
+    right_arr = sdfg.arrays[right_operand] if right_operand in sdfg.arrays else None
 
-    # Keep Python literals weak for promotion, but pass descriptors for explicitly typed scalars and arrays.
+    # Pass literals by value so they stay weak, unlike explicitly typed scalar descriptors.
     restype, (left_cast, right_cast) = result_type([left_arr or left_operand, right_arr or right_operand])
 
     left_shape = left_arr.shape if left_arr else [1]
@@ -135,36 +128,24 @@ def _array_array_where(
     code = f"__out = {branches[0]} if __incond else {branches[1]}"
 
     if singleton:
-        connectors = {"__incond"}
-        if left_arr:
-            connectors.add("__in1")
-        if right_arr:
-            connectors.add("__in2")
-        tasklet = state.add_tasklet("_where_", connectors, {"__out"}, code)
-        n0 = state.add_read(cond_operand)
-        n3 = state.add_write(out_operand)
+        tasklet = state.add_tasklet("_where_", {"__incond"}, {"__out"}, code)
+        cond = state.add_read(cond_operand)
+        out = state.add_write(out_operand)
         if generated_nodes is not None:
-            generated_nodes.add(tasklet)
-            generated_nodes.add(n0)
-            generated_nodes.add(n3)
-        state.add_edge(n0, None, tasklet, "__incond", Memlet.from_array(cond_operand, cond_arr))
-        if left_arr:
-            if left_operand_node:
-                n1 = left_operand_node
-            else:
-                n1 = state.add_read(left_operand)
-                if generated_nodes is not None:
-                    generated_nodes.add(n1)
-            state.add_edge(n1, None, tasklet, "__in1", Memlet.from_array(left_operand, left_arr))
-        if right_arr:
-            if right_operand_node:
-                n2 = right_operand_node
-            else:
-                n2 = state.add_read(right_operand)
-                if generated_nodes is not None:
-                    generated_nodes.add(n2)
-            state.add_edge(n2, None, tasklet, "__in2", Memlet.from_array(right_operand, right_arr))
-        state.add_edge(tasklet, "__out", n3, None, Memlet.from_array(out_operand, out_arr))
+            generated_nodes.update((tasklet, cond, out))
+        state.add_edge(cond, None, tasklet, "__incond", Memlet.from_array(cond_operand, cond_arr))
+        for connector, operand, arr, given in (
+            ("__in1", left_operand, left_arr, left_operand_node),
+            ("__in2", right_operand, right_arr, right_operand_node),
+        ):
+            if arr is None:
+                continue
+            tasklet.add_in_connector(connector)
+            src = given or state.add_read(operand)
+            if generated_nodes is not None and given is None:
+                generated_nodes.add(src)
+            state.add_edge(src, None, tasklet, connector, Memlet.from_array(operand, arr))
+        state.add_edge(tasklet, "__out", out, None, Memlet.from_array(out_operand, out_arr))
     else:
         inputs = {}
         inputs["__incond"] = Memlet.simple(cond_operand, cond_idx)
