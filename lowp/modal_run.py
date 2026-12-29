@@ -2,23 +2,20 @@
 """Run one command on a Modal B200, e.g. python lowp/modal_run.py -- python -m pytest -v -m gpu tests/library."""
 
 import argparse
+import importlib.metadata
 import os
 import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
-from importlib.metadata import version
 from pathlib import Path
 
 import modal
 
 
 def _pack_sources(destination: Path) -> None:
-    """Pack only source files and build inputs from this checkout.
-
-    :param destination: Local tar file to mount for this invocation.
-    """
+    """Pack only checkout sources and build inputs into the tar file mounted for this run."""
     root = Path(__file__).resolve().parents[1]
     scripts = {".py", ".sh", ".cpp", ".cu", ".h", ".cuh", ".hpp"}
     sources = scripts | {".c", ".cc", ".cxx", ".inl", ".cmake"}
@@ -39,11 +36,13 @@ def _pack_sources(destination: Path) -> None:
             base = root / tree
             if base.is_symlink():
                 raise ValueError(f"Refusing to upload a linked directory: {tree}")
+            suffixes = scripts if tree == "lowp" else sources
             for directory, dirs, files in os.walk(base):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and d not in excluded]
+                folder = Path(directory)
                 for name in files:
-                    path = Path(directory) / name
-                    if name.startswith(".") or path.suffix not in (scripts if tree == "lowp" else sources):
+                    path = folder / name
+                    if name.startswith(".") or path.suffix not in suffixes:
                         continue
                     if not path.is_symlink() and path.is_file():
                         archive.add(path, path.relative_to(root), recursive=False)
@@ -91,10 +90,11 @@ if modal.is_local():
     # Keep mounts explicit: neither Modal's source discovery nor the image build needs the checkout.
     staging = tempfile.TemporaryDirectory()
     if metrics := os.environ.get("LOWP_METRICS"):
-        from icon_metrics import stage_verified_npz
+        # Only the local client needs the ICON staging code, and only for runs with metrics.
+        import icon_metrics
 
         verified = Path(staging.name) / "icon_metrics.npz"
-        stage_verified_npz(Path(metrics), verified)
+        icon_metrics.stage_verified_npz(Path(metrics), verified)
         remote = "/work/icon_metrics.npz"
         image = image.env({"LOWP_METRICS": remote}).add_local_file(verified, remote)
     bundle = Path(staging.name) / "source.tar"
@@ -145,7 +145,7 @@ def run(command: list[str]) -> tuple[int, dict[str, bytes]]:
         archive.extractall("/work", filter="data")
     print(sys.version, flush=True)
     for package in ("numpy", "ml_dtypes", "cupy-cuda13x", "pytest", "scipy", "cmake", "ninja", "matplotlib"):
-        print(package, version(package), flush=True)
+        print(package, importlib.metadata.version(package), flush=True)
     for probe in (
         ["nvidia-smi", "--query-gpu=name,driver_version,compute_cap", "--format=csv"],
         ["nvcc", "--version"],
@@ -169,13 +169,12 @@ def run(command: list[str]) -> tuple[int, dict[str, bytes]]:
 
 
 def main() -> int:
-    """Run the ephemeral app and save returned files before propagating the command's exit status.
-
-    :return: Remote command exit status.
-    """
+    """Save the returned files and propagate the remote command's exit status."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("results"), help="Local directory for /tmp/results")
-    parser.add_argument("command", nargs=argparse.REMAINDER)
+    parser.add_argument(
+        "--output", type=Path, default=Path("results"), help="Local copy of /tmp/results (default: %(default)s)"
+    )
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="Remote executable and arguments, preceded by --")
     args = parser.parse_args()
     if args.command[:1] != ["--"] or len(args.command) < 2:
         parser.error("expected -- followed by a command")

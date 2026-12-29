@@ -1,7 +1,7 @@
 <!-- Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved. -->
 # Block-scaled matrix multiplication PR drafts
 
-## [1](https://github.com/konradha/dace/compare/master...block-scaled-matmul) — Add block-scaled matrix multiplication and a CPU reference
+## [1](https://github.com/spcl/dace/compare/main...konradha:block-scaled-matmul) — Add block-scaled matrix multiplication and a CPU reference
 
 Ordinary GEMM cannot express a different scale for every block along each input row. Add `blas.block_scaled_matmul` and a `BlockScaledMatMul` node for already quantized operands. The operation writes `alpha * A @ B.T`, with B stored as `[N, K]`.
 

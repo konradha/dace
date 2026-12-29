@@ -44,57 +44,44 @@ class ExpandGemvPure(ExpandTransformation):
         node.validate(parent_sdfg, parent_state)
         sdfg = dace.SDFG(node.label + "_sdfg")
         (
-            (edge_a, outer_array_a, shape_a, strides_a),
-            (edge_x, outer_array_x, _, _, shape_x, strides_x),
-            (edge_y, outer_array_y, _, _, shape_y, strides_y),
+            (_, desc_a, shape_a, strides_a),
+            (_, desc_x, _, _, shape_x, strides_x),
+            (_, desc_y, _, _, shape_y, strides_y),
         ) = gemv_operands(node, parent_state, parent_sdfg)
-        dtype_a = outer_array_a.dtype
-        dtype_x = outer_array_x.dtype
-        dtype_y = outer_array_y.dtype
 
-        if outer_array_a.dtype.veclen > 1 or outer_array_x.dtype.veclen > 1:
+        if desc_a.dtype.veclen > 1 or desc_x.dtype.veclen > 1:
             raise NotImplementedError("Vectorization for pure GEMV NYI.")
 
-        if node.transA:
-            trans_shape_a = list(reversed(shape_a))
-        else:
-            trans_shape_a = shape_a
+        N, M = reversed(shape_a) if node.transA else shape_a
+        if M != shape_x[0]:
+            raise SyntaxError(f"Matrix-vector product size mismatch: {M} vs. {shape_x[0]}")
 
-        if trans_shape_a[1] != shape_x[0]:
-            raise SyntaxError(f"Matrix-vector product size mismatch: {trans_shape_a[1]} vs. {shape_x[0]}")
-
-        N, M = trans_shape_a[0], trans_shape_a[1]
-
-        blas_helpers.check_one_device(outer_array_a, outer_array_x)
-
-        _, array_a = sdfg.add_array("_A", shape_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
-        _, array_x = sdfg.add_array("_x", shape_x, dtype_x, strides=strides_x, storage=outer_array_x.storage)
-        _, array_y = sdfg.add_array("_y", shape_y, dtype_y, strides=strides_y, storage=outer_array_y.storage)
+        blas_helpers.check_one_device(desc_a, desc_x)
+        sdfg.add_array("_A", shape_a, desc_a.dtype, strides=strides_a, storage=desc_a.storage)
+        sdfg.add_array("_x", shape_x, desc_x.dtype, strides=strides_x, storage=desc_x.storage)
+        sdfg.add_array("_y", shape_y, desc_y.dtype, strides=strides_y, storage=desc_y.storage)
         blas_helpers.add_scale_scalars(sdfg, node, parent_state, parent_sdfg)
 
         ranges = {"__i0": f"0:{N}", "__i1": f"0:{M}"}
         a = dace.Memlet.simple("_A", "__i1, __i0" if node.transA else "__i0, __i1")
         x = dace.Memlet("_x[__i1]")
-        if blas_helpers.needs_fp32_product(dtype_a, dtype_x, dtype_y):
+        if blas_helpers.needs_fp32_product(desc_a.dtype, desc_x.dtype, desc_y.dtype):
             return blas_helpers.fp32_product(node, sdfg, ranges, a, x, "_y", "__i0")
 
         alpha, alpha_inputs = blas_helpers.scale_term(node, "alpha", node.alpha)
-        beta, beta_inputs = blas_helpers.scale_term(node, "beta", node.beta)
         zero = blas_helpers.is_literal_scale(node, "beta", node.beta, 0)
         mul_program = f"__out = {alpha} * __A * __x"
 
         init_state = sdfg.add_state(node.label + "_initstate")
         state = sdfg.add_state_after(init_state, node.label + "_state")
 
-        if zero:
-            mul_out, mul_out_array = "_y", array_y
-            output_nodes = None
-        else:
-            mul_out, mul_out_array = tmp, array_tmp = sdfg.add_transient(
-                "gemv_tmp", shape_y, dtype_y, storage=outer_array_y.storage, find_new_name=True
+        mul_out = "_y"
+        output_nodes = None
+        if not zero:
+            mul_out, _ = sdfg.add_transient(
+                "gemv_tmp", shape_y, desc_y.dtype, storage=desc_y.storage, find_new_name=True
             )
-
-            access_tmp = state.add_read(tmp)
+            access_tmp = state.add_read(mul_out)
             output_nodes = {mul_out: access_tmp}
 
         # Initialization map
@@ -118,21 +105,17 @@ class ExpandGemvPure(ExpandTransformation):
             output_nodes=output_nodes,
         )
 
-        add_program = f"__y_out = ({beta} * __y_in) + __tmp"
-
-        memlet_idx = "__i"
-
-        # addition map
         if not zero:
+            beta, beta_inputs = blas_helpers.scale_term(node, "beta", node.beta)
             state.add_mapped_tasklet(
                 "_Add_",
                 {"__i": f"0:{N}"},
                 {
-                    "__y_in": dace.Memlet(f"_y[{memlet_idx}]"),
+                    "__y_in": dace.Memlet("_y[__i]"),
                     "__tmp": dace.Memlet(f"{mul_out}[__i]"),
                     **beta_inputs,
                 },
-                add_program,
+                f"__y_out = ({beta} * __y_in) + __tmp",
                 {"__y_out": dace.Memlet("_y[__i]")},
                 external_edges=True,
                 input_nodes={mul_out: access_tmp},

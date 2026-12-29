@@ -11,15 +11,13 @@ from dace import data as dt
 from dace import memlet as mm
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
-from dace.libraries.blas import environments
+from dace.libraries.blas import blas_helpers, environments
 from dace.libraries.blas.blas_helpers import (
     blas_prefix,
     check_access,
     cublas_type_metadata,
     dtype_to_cudadatatype,
-    fp32_product,
     matrix_view,
-    needs_fp32_product,
     packed_unit_extent,
     reject_overlapping_output,
     same_memory,
@@ -86,55 +84,39 @@ class ExpandGemmPure(ExpandTransformation):
         sdfg = dace.SDFG(node.label + "_sdfg")
 
         adata, bdata, cdata = _get_matmul_operands(node, parent_state, parent_sdfg)
-        edge_a, outer_array_a, shape_a, strides_a = _matrix_operand(adata)
-        edge_b, outer_array_b, shape_b, strides_b = _matrix_operand(bdata)
-        edge_c, outer_array_c, _, strides_c = _matrix_operand(cdata)
+        edge_a, desc_a, shape_a, strides_a = _matrix_operand(adata)
+        edge_b, desc_b, shape_b, strides_b = _matrix_operand(bdata)
+        edge_c, desc_c, _, strides_c = _matrix_operand(cdata)
 
-        dtype_a = outer_array_a.dtype
-        dtype_b = outer_array_b.dtype
-        dtype_c = outer_array_c.dtype
-
-        if node.transA:
-            trans_shape_a = list(reversed(shape_a))
-        else:
-            trans_shape_a = shape_a
-
-        if node.transB:
-            trans_shape_b = list(reversed(shape_b))
-        else:
-            trans_shape_b = shape_b
-
-        if len(trans_shape_a) != 2 or len(trans_shape_b) != 2:
+        if len(shape_a) != 2 or len(shape_b) != 2:
             raise SyntaxError("Matrix sizes must match")
-        res = equal(trans_shape_a[1], trans_shape_b[0])
+        M, K = reversed(shape_a) if node.transA else shape_a
+        K_b, N = reversed(shape_b) if node.transB else shape_b
+        res = equal(K, K_b)
         if res is None:
-            warnings.warn(
-                f"First matrix columns {trans_shape_a[1]} may not match second matrix rows {trans_shape_b[0]}",
-                UserWarning,
-            )
+            warnings.warn(f"First matrix columns {K} may not match second matrix rows {K_b}", UserWarning)
         elif not res:
             raise SyntaxError("Matrix sizes must match")
-        M, K, N = trans_shape_a[0], trans_shape_a[1], trans_shape_b[1]
         shape_c = (M, N)
 
-        window_a, strides_a, index_a = _operand_window(edge_a, outer_array_a, shape_a, strides_a)
-        window_b, strides_b, index_b = _operand_window(edge_b, outer_array_b, shape_b, strides_b)
-        window_c, strides_c, index_c = _operand_window(edge_c, outer_array_c, shape_c, strides_c)
-        sdfg.add_array("_a", window_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
-        sdfg.add_array("_b", window_b, dtype_b, strides=strides_b, storage=outer_array_b.storage)
-        sdfg.add_array("_c", window_c, dtype_c, strides=strides_c, storage=outer_array_c.storage)
+        window_a, strides_a, index_a = _operand_window(edge_a, desc_a, shape_a, strides_a)
+        window_b, strides_b, index_b = _operand_window(edge_b, desc_b, shape_b, strides_b)
+        window_c, strides_c, index_c = _operand_window(edge_c, desc_c, shape_c, strides_c)
+        sdfg.add_array("_a", window_a, desc_a.dtype, strides=strides_a, storage=desc_a.storage)
+        sdfg.add_array("_b", window_b, desc_b.dtype, strides=strides_b, storage=desc_b.storage)
+        sdfg.add_array("_c", window_c, desc_c.dtype, strides=strides_c, storage=desc_c.storage)
 
-        ranges = {f"__i{i}": f"0:{s}" for i, s in enumerate([M, N, K])}
+        ranges = {"__i0": f"0:{M}", "__i1": f"0:{N}", "__i2": f"0:{K}"}
         a = dace.Memlet.simple("_a", index_a("__i2", "__i0") if node.transA else index_a("__i0", "__i2"))
         b = dace.Memlet.simple("_b", index_b("__i1", "__i2") if node.transB else index_b("__i2", "__i1"))
-        c = index_c("__i0", "__i1")
-        if needs_fp32_product(dtype_a, dtype_b, dtype_c):
-            return fp32_product(node, sdfg, ranges, a, b, "_c", c)
+        c_indices = index_c("__i0", "__i1")
+        if blas_helpers.needs_fp32_product(desc_a.dtype, desc_b.dtype, desc_c.dtype):
+            return blas_helpers.fp32_product(node, sdfg, ranges, a, b, "_c", c_indices)
 
         if equal_valued(1, node.alpha):
             mul_program = "__out = __a * __b"
         else:
-            mul_program = f"__out = {_cast_to_dtype_str(node.alpha, dtype_a.type)} * __a * __b"
+            mul_program = f"__out = {_cast_to_dtype_str(node.alpha, desc_a.dtype.type)} * __a * __b"
 
         if equal_valued(1, node.beta):
             state = sdfg.add_state(node.label + "_state")
@@ -157,11 +139,11 @@ class ExpandGemmPure(ExpandTransformation):
             pass
         else:
             # Beta map
-            add_program = f"__y = ({_cast_to_dtype_str(node.beta, dtype_a.type)} * __c)"
+            add_program = f"__y = ({_cast_to_dtype_str(node.beta, desc_a.dtype.type)} * __c)"
 
             # manually broadcasting C to [M, N]
             if list(shape_c) == [M, N]:
-                memlet_idx = index_c("__i0", "__i1")
+                memlet_idx = c_indices
             elif list(shape_c) == [1, N]:
                 memlet_idx = "0, __i1"
             elif list(shape_c) == [M, 1]:
@@ -178,7 +160,7 @@ class ExpandGemmPure(ExpandTransformation):
                     "__c": dace.Memlet.simple("_c", memlet_idx),
                 },
                 add_program,
-                {"__y": dace.Memlet.simple("_c", index_c("__i0", "__i1"))},
+                {"__y": dace.Memlet.simple("_c", c_indices)},
                 external_edges=True,
             )
 
@@ -188,7 +170,7 @@ class ExpandGemmPure(ExpandTransformation):
             ranges,
             {"__a": a, "__b": b},
             mul_program,
-            {"__out": dace.Memlet.simple("_c", c, wcr_str="lambda x, y: x + y")},
+            {"__out": dace.Memlet.simple("_c", c_indices, wcr_str="lambda x, y: x + y")},
             external_edges=True,
         )
 
@@ -301,36 +283,27 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
         if any(t in (dace.float8_e4m3fn, dace.float8_e5m2) for t in types):
             raise TypeError("cuBLAS/hipBLAS Gemm does not support FP8 operands")
 
+        dtype = adesc.dtype.base_type
         acctype = node.compute_type
         if dace.bfloat16 in types:
-            # BF16 has no typed GEMM routine. GemmEx takes the scales in the compute type, not the storage type.
-            if (
-                adesc.dtype != dace.bfloat16
-                or bdesc.dtype != dace.bfloat16
-                or cdesc.dtype
-                not in (
-                    dace.bfloat16,
-                    dace.float32,
-                )
-            ):
+            bf16_inputs = adesc.dtype == bdesc.dtype == dace.bfloat16
+            if not bf16_inputs or cdesc.dtype not in (dace.bfloat16, dace.float32):
                 raise TypeError("BF16 Gemm requires BF16 A and B and BF16 or FP32 C")
             if "_c" in node.in_connectors and not same_memory(node, state, "_c", "_c"):
                 raise ValueError("BF16 GemmEx updates C in place: input and output C must be the same subset")
-            if node.accumulator_type not in (None, dace.float32) or acctype not in (
-                None,
-                "CUBLAS_COMPUTE_32F",
-                "HIPBLAS_COMPUTE_32F",
-            ):
+            fp32_compute = (None, "CUBLAS_COMPUTE_32F", "HIPBLAS_COMPUTE_32F")
+            if node.accumulator_type not in (None, dace.float32) or acctype not in fp32_compute:
                 raise ValueError("BF16 Gemm requires FP32 accumulation and compute type")
             if np.iscomplexobj(node.alpha) or np.iscomplexobj(node.beta):
                 raise TypeError("BF16 Gemm requires real alpha and beta")
+
+            # BF16 requires GemmEx, which takes alpha and beta in the compute type.
             acctype = "CUBLAS_COMPUTE_32F"
-            scale_dtype, cdtype, factort = dace.float32, "float", "Float"
-            func = cls.ex_suffix
-        else:
-            scale_dtype = adesc.dtype.base_type
-            letter, cdtype, factort = cublas_type_metadata(scale_dtype)
-            func = cls.funcname(letter)
+            dtype = dace.float32
+
+        letter, cdtype, factort = cublas_type_metadata(dtype)
+        use_gemmex = acctype is not None or node.accumulator_type is not None or node.algorithm is not None
+        func = cls.ex_suffix if use_gemmex else cls.funcname(letter)
 
         call_prefix = cls.environments[0].handle_setup_code(node)
         call_suffix = ""
@@ -344,19 +317,19 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
         if node.alpha not in constants or node.beta not in constants:
             # Deal with complex input constants
             if isinstance(node.alpha, complex):
-                alpha = f"{scale_dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
+                alpha = f"{dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
             else:
-                alpha = f"{scale_dtype.ctype}({node.alpha})"
+                alpha = f"{dtype.ctype}({node.alpha})"
             if isinstance(node.beta, complex):
-                beta = f"{scale_dtype.ctype}({node.beta.real}, {node.beta.imag})"
+                beta = f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
             else:
-                beta = f"{scale_dtype.ctype}({node.beta})"
+                beta = f"{dtype.ctype}({node.beta})"
 
             # Set pointer mode to host
             call_prefix += f"""{cls.check_error}(
             {cls.set_pointer_mode}(__dace_{cls.backend}blas_handle, {cls.pointer_host}));
-            {scale_dtype.ctype} __alpha = {alpha};
-            {scale_dtype.ctype} __beta = {beta};
+            {dtype.ctype} __alpha = {alpha};
+            {dtype.ctype} __beta = {beta};
             """
             call_suffix += f"""{cls.check_error}(
             {cls.set_pointer_mode}(__dace_{cls.backend}blas_handle, {cls.pointer_device}));"""
@@ -368,12 +341,10 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
 
         # Set up options for code formatting
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdtype, func)
-        opt["arr_prefix"] = arr_prefix = ""
-        if needs_copy:
-            opt["arr_prefix"] = arr_prefix = "_conn"
+        opt["arr_prefix"] = arr_prefix = "_conn" if needs_copy else ""
 
         # Matrix multiplication
-        if acctype is None and node.accumulator_type is None and node.algorithm is None:
+        if not use_gemmex:
             opt["backend"] = cls.backend
             opt["backend_op_ta"] = cls.backend_op(opt["ta"])
             opt["backend_op_tb"] = cls.backend_op(opt["tb"])
@@ -389,7 +360,7 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
                 ({dtype}*){arr_prefix}_c, {ldc}));""".format_map(opt)
         else:
             if acctype is None:
-                acc_dtype = node.accumulator_type if node.accumulator_type is not None else scale_dtype
+                acc_dtype = node.accumulator_type if node.accumulator_type is not None else dtype
                 acctype = f"{cls.backend.upper()}BLAS_COMPUTE_{to_cublas_computetype(acc_dtype)}"
 
             algorithm = f"{cls.backend.upper()}BLAS_GEMM_DEFAULT_TENSOR_OP"
@@ -397,7 +368,7 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
                 algorithm = node.algorithm
 
             call = f"""
-            {cls.check_error}({cls.backend}blas{cls.ex_suffix}(__dace_{cls.backend}blas_handle,
+            {cls.check_error}({cls.backend}blas{func}(__dace_{cls.backend}blas_handle,
                 {cls.backend_op(opt["ta"])},
                 {cls.backend_op(opt["tb"])},
                 {opt["M"]}, {opt["N"]}, {opt["K"]},

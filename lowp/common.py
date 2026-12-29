@@ -21,6 +21,11 @@ from typing import Any
 
 import numpy as np
 
+BLAS_IMPLEMENTATIONS = {"cpu": "pure", "cuda": "cuBLAS", "hip": "hipBLAS"}
+DEVICES = tuple(BLAS_IMPLEMENTATIONS)
+# Full runs use these as matrix dimensions or stencil plane counts.
+DEFAULT_SIZES = (4096, 8192, 16384)
+MIN_FULL_REPETITIONS = 30
 _WARMUPS = 3
 _CONFIG_KEYS = (
     "compiler.build_type",
@@ -38,12 +43,55 @@ _CONFIG_KEYS = (
 )
 
 
-def _cupy(device: str) -> ModuleType:
-    """Load the GPU runtime only for GPU runs.
+def _gemm_args(parser: argparse.ArgumentParser, *, block: bool = False) -> argparse.Namespace:
+    """Use the same workloads for standalone Gemm and the block-scaled baselines."""
+    parser.add_argument("--device", choices=DEVICES, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    if block:
+        parser.add_argument("--machine", choices=("b200", "gfx950", "mi300a"))
+    parser.add_argument("--sizes", nargs="+", type=int)
+    parser.add_argument("--repetitions", type=int)
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+    if args.device == "cpu" and not args.smoke:
+        parser.error("CPU runs are smoke checks only; use --smoke")
+    if args.sizes is None:
+        smoke_size = 32 if args.device == "cpu" else 256
+        args.sizes = (smoke_size,) if args.smoke else DEFAULT_SIZES
+    if args.repetitions is None:
+        args.repetitions = 3 if args.smoke else MIN_FULL_REPETITIONS
+    if block and (args.repetitions < 1 or any(n <= 0 or n % 32 for n in args.sizes)):
+        parser.error("sizes must be positive multiples of 32 and repetitions must be positive")
+    if not block and (args.repetitions < 1 or any(n < 2 for n in args.sizes)):
+        parser.error("sizes must be at least 2 and repetitions must be positive")
+    if not args.smoke and (args.repetitions < MIN_FULL_REPETITIONS or any(n not in DEFAULT_SIZES for n in args.sizes)):
+        parser.error(f"use sizes from {DEFAULT_SIZES} and at least {MIN_FULL_REPETITIONS} repetitions, or pass --smoke")
+    return args
 
-    :param device: Requested GPU backend.
-    :return: CuPy built for that backend.
-    """
+
+def _compile_direct(device: str, *, lt: bool) -> ctypes.CDLL:
+    """Build and load a standalone BLAS wrapper with the selected toolkit's headers and ABI."""
+    if device == "hip":
+        command = ["hipcc", "-fPIC", "-DLOWP_HIP"]
+        libraries = ["-lhipblaslt", "-lhipblas"] if lt else ["-lhipblas"]
+    else:
+        command = ["nvcc", "-Xcompiler", "-fPIC"]
+        libraries = ["-lcublasLt", "-lcublas"] if lt else ["-lcublas"]
+        if lt:
+            command.extend(["--cudart", "shared"])
+    if lt:
+        from dace.libraries.blas import block_formats
+
+        command.extend(["-I", str(Path(block_formats.__file__).with_name("include"))])
+    source = Path(__file__).with_name("direct_lt.cpp" if lt else "direct_blas.cpp")
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / source.with_suffix(".so").name
+        subprocess.run([*command, "-std=c++17", "-O3", "-shared", source, *libraries, "-o", target], check=True)
+        return ctypes.CDLL(str(target))
+
+
+def _cupy(device: str) -> ModuleType:
+    """Load CuPy only for GPU runs and check that it targets the requested backend."""
     if device not in ("cuda", "hip"):
         raise ValueError(f"Expected cpu, cuda or hip, got {device!r}")
     import cupy as cp
@@ -107,12 +155,7 @@ def measure(call: Callable[[], None], device: str, repetitions: int, *, stream: 
 
 
 def _append_csv(path: Path, fields: list[str], rows: Iterable[dict[str, object]]) -> None:
-    """Append a case, atomically expanding the header only when new metrics appear.
-
-    :param path: Suite results file.
-    :param fields: Column names for the incoming case.
-    :param rows: New observations, one dictionary per row.
-    """
+    """Append a case in place unless new metrics require an atomic rewrite with a wider header."""
     with path.open("a+", newline="", encoding="utf-8") as file:
         file.seek(0)
         reader = csv.DictReader(file)
@@ -140,12 +183,7 @@ def _append_csv(path: Path, fields: list[str], rows: Iterable[dict[str, object]]
 
 
 def _summary(samples: list[float], prefix: str = "") -> dict[str, float]:
-    """Compute linearly interpolated quartiles, including for single-sample smoke runs.
-
-    :param samples: Elapsed milliseconds.
-    :param prefix: Timing method prefix for column names.
-    :return: Quartiles and interquartile range in milliseconds.
-    """
+    """Return interpolated quartiles and IQR in milliseconds, even for single-sample smoke runs."""
     if not samples or any(not math.isfinite(value) or value < 0 for value in samples):
         raise ValueError("Expected finite, nonnegative timing samples")
     q1, median, q3 = np.percentile(samples, (25, 50, 75))
@@ -154,10 +192,7 @@ def _summary(samples: list[float], prefix: str = "") -> dict[str, float]:
 
 @contextmanager
 def _output_lock(output: Path) -> Iterator[None]:
-    """Serialize suite writers even when replacing a CSV changes its inode.
-
-    :param output: Run directory on the Linux benchmark host.
-    """
+    """Lock the run directory on Linux because replacing a CSV changes its inode."""
     import fcntl
 
     directory = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
@@ -181,7 +216,8 @@ def record(output: Path, suite: str, samples: list[float], **metrics: object) ->
     events = samples.event_ms if isinstance(samples, _Samples) else None
     stats = _summary(samples)
     raw_fields = ["sample", "time_ms", "event_ms"]
-    reserved = set(raw_fields) | {"repetitions"} | set(stats) | {f"event_{key}" for key in stats}
+    reserved = {*raw_fields, "repetitions", *stats}
+    reserved.update(f"event_{key}" for key in stats)
     if events is not None:
         if len(events) != len(samples):
             raise ValueError("Host and event sample counts differ")
@@ -215,11 +251,7 @@ def _probe(pattern: str, *command: str) -> str | None:
 
 
 def _sysfs(path: Path) -> str | None:
-    """Read an optional numeric Linux hardware property.
-
-    :param path: Driver or sensor file.
-    :return: Numeric value or dotted version, if exposed by this host.
-    """
+    """Read a numeric value or dotted version from a Linux driver or sensor, if available."""
     try:
         value = path.read_text().strip()
     except OSError:
@@ -265,12 +297,15 @@ def _blas_version(name: str) -> int | str | None:
         destroy(handle)
 
 
-def _gpu_metadata(device: str) -> dict[str, object]:
-    """Describe the selected logical GPU, not necessarily physical GPU zero.
+def _gpu_arch(device: str, props: dict[str, Any]) -> str:
+    """Return the benchmark architecture without HIP feature suffixes."""
+    if device == "cuda":
+        return f"sm_{props['major']}{props['minor']}"
+    return os.fsdecode(props["gcnArchName"]).split(":", 1)[0]
 
-    :param device: Requested runtime backend.
-    :return: Hardware, SDK, library, driver and clock fields.
-    """
+
+def _gpu_metadata(device: str) -> dict[str, object]:
+    """Collect hardware and software versions and clocks for the selected GPU, not necessarily GPU zero."""
     cp = _cupy(device)
     runtime = cp.cuda.runtime
     index = runtime.getDevice()
@@ -290,7 +325,6 @@ def _gpu_metadata(device: str) -> dict[str, object]:
                 rate = None
         clocks[f"rated_{kind}_khz"] = rate
     if device == "cuda":
-        arch = f"sm_{props['major']}{props['minor']}"
         sdk = _probe(r"\bV([0-9.]+)", "nvcc", "--version")
         libraries = {"cuBLAS": _blas_version("cublas"), "cuBLASLt": _blas_version("cublasLt")}
         reading = _probe(
@@ -308,7 +342,6 @@ def _gpu_metadata(device: str) -> dict[str, object]:
             if memory.strip().isdigit():
                 clocks["current_memory_khz"] = int(memory) * 1000
     else:
-        arch = os.fsdecode(props["gcnArchName"]).split(":", 1)[0]
         sdk = _probe(r"^\s*([0-9.]+)", "hipconfig", "--version")
         libraries = {
             "hipBLAS": _blas_version("hipblas"),
@@ -329,7 +362,7 @@ def _gpu_metadata(device: str) -> dict[str, object]:
     return {
         "gpu": {
             "name": os.fsdecode(props["name"]),
-            "arch": arch,
+            "arch": _gpu_arch(device, props),
             "device_index": index,
             "pci_bus_id": bus,
             "memory_bytes": props["totalGlobalMem"],
@@ -345,12 +378,13 @@ def _gpu_metadata(device: str) -> dict[str, object]:
 
 def main() -> None:
     """Write the allowlisted run environment to ``--output/metadata.json``."""
+    # Only metadata collection needs the DaCe configuration and package versions.
     import ml_dtypes
 
     import dace
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", choices=("cpu", "cuda", "hip"), required=True)
+    parser.add_argument("--device", choices=DEVICES, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     metadata = {

@@ -2,7 +2,7 @@
 """One point per map iteration, with the same layout and launch geometry at every precision."""
 
 import dace
-from dace.transformation.passes.narrow_read_only_storage import NarrowReadOnlyStorage
+from dace.transformation.passes import narrow_read_only_storage
 
 TRIAD = "triad"
 SEVEN = "seven_point"
@@ -34,7 +34,8 @@ def _expression(kernel: str, mixed: bool) -> tuple[dict[str, str], str]:
             "i+2,j+1,k+1",
         )
         reads = {f"u_{name}": f"u[{index}]" for name, index in zip(COEFFICIENTS, neighbors, strict=True)}
-        return reads, "result = " + " + ".join(f"_{name} * u_{name}" for name in COEFFICIENTS) + ";"
+        products = " + ".join(f"_{name} * u_{name}" for name in COEFFICIENTS)
+        return reads, f"result = {products};"
     reads = {"_vn": "vn[i,j,k]", "_vt": "vt[i,j,k]"}
     if mixed:
         # icon4py widens the tangential product, not its factors.
@@ -59,7 +60,8 @@ def build(kernel: str, size: int, precision: str, narrow: dace.typeclass | None,
     sdfg = dace.SDFG(f"lp_{kernel}_{precision}{suffix}_{device}_{size}")
     shape = (size, SIDE, SIDE)
     dtype = dace.float64 if precision == "fp64" else dace.float32
-    for name in (*FIELDS[kernel], *METRICS[kernel], "out"):
+    inputs = (*FIELDS[kernel], *METRICS[kernel])
+    for name in (*inputs, "out"):
         dimensions = tuple(n + 2 for n in shape) if name == "u" else shape
         field_type = dace.float64 if precision == "mixed" and name == "vn" else dtype
         sdfg.add_array(name, dimensions, field_type)
@@ -71,7 +73,7 @@ def build(kernel: str, size: int, precision: str, narrow: dace.typeclass | None,
     connectors = {key: sdfg.arrays[read.data].dtype for key, read in reads.items()}
     connectors.update({f"_{name}": dtype for name in METRICS[kernel]})
     point = state.add_tasklet("evaluate", connectors, {"result": dtype}, body, language=dace.Language.CPP)
-    for name in (*FIELDS[kernel], *METRICS[kernel]):
+    for name in inputs:
         entry.add_in_connector(f"IN_{name}")
         entry.add_out_connector(f"OUT_{name}")
         state.add_edge(state.add_read(name), None, entry, f"IN_{name}", sdfg.make_array_memlet(name))
@@ -87,7 +89,7 @@ def build(kernel: str, size: int, precision: str, narrow: dace.typeclass | None,
     state.add_memlet_path(point, exit_, state.add_write("out"), src_conn="result", memlet=dace.Memlet("out[i,j,k]"))
 
     if narrow is not None:
-        NarrowReadOnlyStorage(METRICS[kernel], target_type=narrow).apply_pass(sdfg, {})
+        narrow_read_only_storage.NarrowReadOnlyStorage(METRICS[kernel], target_type=narrow).apply_pass(sdfg, {})
     if device != "cpu":
         for desc in sdfg.arrays.values():
             if not desc.transient:

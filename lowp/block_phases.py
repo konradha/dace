@@ -3,15 +3,14 @@
 
 from __future__ import annotations
 
-import ctypes
-from functools import partial
+import functools
 from typing import TYPE_CHECKING, Any
 
 import common
+import gemm
 
 import dace
-from dace.libraries.blas import blas_helpers
-from dace.libraries.blas.block_formats import FORMATS
+from dace.libraries.blas import blas_helpers, block_formats, block_scaled_layout
 
 if TYPE_CHECKING:
     import cupy as cp
@@ -19,15 +18,13 @@ if TYPE_CHECKING:
     from dace.codegen.compiled_sdfg import CompiledSDFG
 
 
+# Aligned sizes share a symbolic square template; smaller smoke cases can use fixed extents.
+_TEMPLATE_SIZE = 128
 _PROGRAMS: dict[tuple[str, str, str, str, int], CompiledSDFG] = {}
 
 
-def _conversion(graph: dace.SDFG, phase: str) -> dace.SDFG:
+def _conversion(converted: dace.SDFG, phase: str) -> dace.SDFG:
     """Keep the initial pair of maps and expose their outputs instead of running the product."""
-    from block_scaled_matmul_test import _product
-
-    node, state = _product(graph)
-    converted = node.implementations[node.implementation].expansion(node, state, graph)
     maps = converted.start_state
     for other in list(converted.states()):
         if other is not maps:
@@ -46,42 +43,40 @@ def _graph(device: str, preset: str, implementation: str, phase: str, unit: int)
     :param unit: Square template extent. All three full sizes reuse one compiled program per operation.
     :param phase: ``end_to_end``, prepared ``kernel``, or an isolated pair of conversion maps.
     """
-    from block_scaled_matmul_test import _product, make_sdfg
+    # Import the graph factory only once block.py has made the test helpers available.
+    import block_scaled_matmul_test as matmul
 
     storage = dace.StorageType.Default if device == "cpu" else dace.StorageType.GPU_Global
-    tiles = dace.symbol("ntiles") if unit == 128 else 1
+    tiles = dace.symbol("ntiles") if unit == _TEMPLATE_SIZE else 1
     if phase == "tiling":
-        from dace.libraries.blas.block_scaled_layout import tile_scales
-
         graph = dace.SDFG("scale_tiling")
         state = graph.add_state()
+        shape = (unit * tiles, (unit // block_formats.FORMATS[preset].block_size) * tiles)
         for name in ("sa", "sb"):
-            shape = (unit * tiles, (unit // FORMATS[preset].block_size) * tiles)
+            target = name + "_tiled"
             graph.add_array(name, shape, dace.uint8, storage=storage)
-            tile_scales(graph, state, name, name + "_tiled")
-            graph.arrays[name + "_tiled"].transient = False
+            block_scaled_layout.tile_scales(graph, state, name, target)
+            graph.arrays[target].transient = False
         return graph
 
-    graph = make_sdfg(preset, unit, unit, unit, implementation, storage=storage)
-    node, state = _product(graph)
-    if unit == 128:
+    graph = matmul.make_sdfg(preset, unit, unit, unit, implementation, storage=storage)
+    node, state = matmul._product(graph)
+    if unit == _TEMPLATE_SIZE:
         graph.add_symbol("ntiles", tiles.dtype)
         for desc in graph.arrays.values():
             desc.set_shape([extent * tiles for extent in desc.shape])
     if phase == "kernel" and device == "cuda":
-        from dace.libraries.blas.block_scaled_layout import tiled_shape
-
         node.scale_layout = "native"
         for name in ("sa", "sb"):
             desc = graph.arrays[name]
-            desc.set_shape(tiled_shape(*desc.shape))
+            desc.set_shape(block_scaled_layout.tiled_shape(*desc.shape))
     for edge in state.edges():
         desc = graph.arrays[edge.data.data]
         edge.data.subset = dace.subsets.Range.from_array(desc)
         edge.data.volume = desc.total_size
 
     if phase in ("widening", "dequantization"):
-        return _conversion(graph, phase)
+        return _conversion(node.implementations[node.implementation].expansion(node, state, graph), phase)
     if preset == "nvfp4":
         graph.add_scalar("tensor_alpha", dace.float32)
         node.alpha = blas_helpers.connect_scale(graph, state, node, "alpha", "tensor_alpha")
@@ -114,24 +109,18 @@ def measure_graph(
     :param arrays: Input and output buffers, plus the NVFP4 scalar for product phases.
     :return: Separate synchronized host and (on GPU) stream event samples.
     """
-    unit = 128 if size % 128 == 0 else size
-    if unit == 128:
-        arrays["ntiles"] = size // 128
+    unit = _TEMPLATE_SIZE if size % _TEMPLATE_SIZE == 0 else size
+    if unit == _TEMPLATE_SIZE:
+        arrays["ntiles"] = size // unit
     key = device, preset, implementation, phase, unit
-    if key not in _PROGRAMS:
+    program = _PROGRAMS.get(key)
+    if program is None:
         graph = _graph(*key)
         graph.name = f"lowp_block_{device}_{preset}_{implementation}_{phase}_{unit}"
-        with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-            program = graph.compile()
-        if stream is not None:
-            handle = program.initialize(**arrays)
-            set_stream = program.get_exported_function("__dace_gpu_set_all_streams")
-            if set_stream is None:
-                raise RuntimeError(f"Cannot bind {graph.name} to the timing stream")
-            set_stream(handle, ctypes.c_void_p(stream.ptr))
+        program = gemm._compile(graph, stream, **arrays)
         _PROGRAMS[key] = program
-    program = _PROGRAMS[key]
-    call = partial(program.fast_call, *program.construct_arguments(**arrays), do_gpu_check=True)
+    args = program.construct_arguments(**arrays)
+    call = functools.partial(program.fast_call, *args, do_gpu_check=True)
     try:
         return common.measure(call, device, repetitions, stream=stream)
     except RuntimeError:

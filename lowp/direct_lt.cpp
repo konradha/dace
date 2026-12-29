@@ -56,6 +56,11 @@ namespace {
         std::size_t workspace_bytes;
         Stream stream;
         Lt lt;
+
+        void matmul() {
+            lt.matmul(format.name, m, n, k, a, sa, b, sb, c, format.input_type, output_type, format.mode, alpha,
+                      workspace_bytes, stream);
+        }
     };
 
     // ctypes copies the message before returning to Python. Avoid allocating while handling exceptions.
@@ -89,10 +94,7 @@ extern "C" const char *direct_create(Product **out, const char *preset, std::int
 }
 
 extern "C" const char *direct_matmul(Product *p) noexcept {
-    return checked([&] {
-        p->lt.matmul(p->format.name, p->m, p->n, p->k, p->a, p->sa, p->b, p->sb, p->c, p->format.input_type,
-                     output_type, p->format.mode, p->alpha, p->workspace_bytes, p->stream);
-    });
+    return checked([&] { p->matmul(); });
 }
 
 extern "C" const char *direct_destroy(Product *p) noexcept {

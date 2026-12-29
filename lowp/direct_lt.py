@@ -5,15 +5,12 @@ from __future__ import annotations
 
 import ctypes
 import functools
-import os
-import subprocess
-import tempfile
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import common
 
-from dace.libraries.blas import BlockScaledMatMul, block_formats
+from dace.libraries import blas
+from dace.libraries.blas import block_formats, block_scaled_layout
 
 if TYPE_CHECKING:
     import cupy as cp
@@ -22,32 +19,19 @@ if TYPE_CHECKING:
 @functools.cache
 def _direct_library(device: str) -> ctypes.CDLL:
     """Compile the standalone host entry points once per toolkit, outside the timed region."""
-    if device == "hip":
-        command = ["hipcc", "-fPIC", "-DLOWP_HIP"]
-        libraries = ["-lhipblaslt", "-lhipblas"]
-    else:
-        command = ["nvcc", "-Xcompiler", "-fPIC", "--cudart", "shared"]
-        libraries = ["-lcublasLt", "-lcublas"]
-    include = Path(block_formats.__file__).with_name("include")
-    source = Path(__file__).with_name("direct_lt.cpp")
-    with tempfile.TemporaryDirectory() as tmp:
-        target = Path(tmp) / "direct_lt.so"
-        subprocess.run(
-            [*command, "-std=c++17", "-O3", "-shared", "-I", include, source, *libraries, "-o", target], check=True
-        )
-        lib = ctypes.CDLL(str(target))
+    lib = common._compile_direct(device, lt=True)
     ptr = ctypes.c_void_p
     lib.direct_create.argtypes = [
         ctypes.POINTER(ptr),
         ctypes.c_char_p,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ptr,
-        ptr,
-        ptr,
-        ptr,
-        ptr,
+        ctypes.c_int64,  # M
+        ctypes.c_int64,  # N
+        ctypes.c_int64,  # K
+        ptr,  # A
+        ptr,  # A scales
+        ptr,  # B
+        ptr,  # B scales
+        ptr,  # C
         ctypes.c_float,
         ctypes.c_size_t,
         ptr,
@@ -85,7 +69,7 @@ def measure_direct(
     runtime = cp.cuda.runtime
     index = runtime.getDevice()
     if device == "hip":
-        arch = os.fsdecode(runtime.getDeviceProperties(index)["gcnArchName"]).split(":", 1)[0]
+        arch = common._gpu_arch(device, runtime.getDeviceProperties(index))
         if arch != "gfx950" or preset == "nvfp4":
             raise ValueError(f"hipBLASLt cannot run {preset} on {arch}; select dequant explicitly")
 
@@ -99,13 +83,15 @@ def measure_direct(
         raise ValueError("Direct Lt requires contiguous buffers on the current GPU")
     if c.dtype != cp.float32 or any(x.itemsize != 1 for x in (a, sa, b, sb)):
         raise TypeError("Direct Lt requires byte inputs and scales and FP32 output")
+    blocks = k // fmt.block_size
     for rows, scales in ((m, sa), (n, sb)):
-        blocks = k // fmt.block_size
         if device == "cuda":
-            rows = (rows + 127) // 128 * 128
-            blocks = (blocks + 3) // 4 * 4
-        if scales.size != rows * blocks:
-            raise ValueError(f"Expected {rows * blocks} native {device} scale bytes, got {scales.size}")
+            height, pitch = block_scaled_layout.tiled_shape(rows, blocks)
+            expected = int(height * pitch)
+        else:
+            expected = rows * blocks
+        if scales.size != expected:
+            raise ValueError(f"Expected {expected} native {device} scale bytes, got {scales.size}")
 
     lib = _direct_library(device)
     handle = ctypes.c_void_p()
@@ -132,7 +118,7 @@ def measure_direct(
             sb.data.ptr,
             c.data.ptr,
             alpha,
-            BlockScaledMatMul.workspace_bytes.default,
+            blas.BlockScaledMatMul.workspace_bytes.default,
             stream.ptr,
         )
     )

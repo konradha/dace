@@ -69,11 +69,7 @@ def _setup(metadata: dict[str, Any], rows: list[Row]) -> tuple[str, str]:
 
 
 def _case(row: Row) -> str:
-    """Label each series by requested configuration, actual route and measured phase.
-
-    :param row: A summary CSV record.
-    :return: Size-independent series label.
-    """
+    """Label a series by configuration, actual route and phase, independent of size."""
     kernel = row["kernel"]
     fields = [
         _KERNELS.get(kernel, kernel),
@@ -86,20 +82,12 @@ def _case(row: Row) -> str:
 
 
 def _size_key(size: str) -> tuple[int, ...]:
-    """Order scalar sizes and multidimensional shapes numerically.
-
-    :param size: Size as recorded by the suite.
-    :return: Dimensions in recorded order.
-    """
+    """Sort scalar sizes and shapes numerically in recorded dimension order."""
     return tuple(map(int, re.findall(r"\d+", size)))
 
 
 def _representatives(rows: list[Row]) -> list[Row]:
-    """Retain even phases measured only at a smaller size.
-
-    :param rows: All measured cases.
-    :return: Largest measured size for each series, in suite order.
-    """
+    """Keep the largest size per series in suite order, including phases measured only at smaller sizes."""
     selected: dict[str, Row] = {}
     for row in rows:
         case = _case(row)
@@ -109,36 +97,28 @@ def _representatives(rows: list[Row]) -> list[Row]:
 
 
 def _cell(row: Row, key: str) -> str:
-    """Format an available metric without turning missing observations into zeros.
-
-    :param row: A measured case.
-    :param key: CSV metric name.
-    :return: Markdown table cell.
-    """
-    if not row.get(key):
+    """Format a Markdown cell, distinguishing missing measurements from zeros."""
+    value = row.get(key)
+    if not value:
         return "—"
     if key.endswith("median_ms"):
         prefix = key.removesuffix("median_ms")
         q1, median, q3 = (float(row[prefix + name]) for name in ("q1_ms", "median_ms", "q3_ms"))
         return f"{median:.4g} [{q1:.4g}–{q3:.4g}]"
     if key == "triad_fraction":
-        return f"{float(row[key]):.1%}"
+        return f"{float(value):.1%}"
     if key == "speedup":
-        return f"{float(row[key]):.3g}×"
+        return f"{float(value):.3g}×"
     if key == "ranges":
-        counts = json.loads(row[key])
+        counts = json.loads(value)
         return "/".join(str(sum(field[name] for field in counts.values())) for name in _RANGE_KEYS)
     if key.endswith("_bytes"):
-        return f"{int(row[key]):,}"
-    return f"{float(row[key]):.3g}"
+        return f"{int(value):,}"
+    return f"{float(value):.3g}"
 
 
 def _table(rows: list[Row]) -> str:
-    """Build one table using only metrics present in the selected records.
-
-    :param rows: Representative measurements.
-    :return: Markdown summary table.
-    """
+    """Build a Markdown table with only the metrics present in the selected rows."""
     metrics = {
         "median_ms": "Host ms",
         "event_median_ms": "Event ms",
@@ -156,7 +136,7 @@ def _table(rows: list[Row]) -> str:
     }
     columns = [key for key in metrics if any(row.get(key) for row in rows)]
     headings = ["Case / route / phase", "Size", *(metrics[key] for key in columns)]
-    lines = [" | ".join(headings), " | ".join([":---", *("---:" for _ in headings[1:])])]
+    lines = [" | ".join(headings), ":---" + " | ---:" * (len(headings) - 1)]
     for row in rows:
         values = [_case(row), row["size"], *(_cell(row, key) for key in columns)]
         lines.append(" | ".join(value.replace("|", r"\|") for value in values))
@@ -172,7 +152,8 @@ def _plot(path: Path, suite: str, target: str, rows: list[Row]) -> str:
     :param rows: All measured cases.
     :return: Axis label for the image description.
     """
-    from matplotlib.figure import Figure
+    # Keep Matplotlib optional when inspecting summaries without rendering a plot.
+    from matplotlib import figure
 
     metric, unit = ("gb_s", "Effective GB/s") if suite == "stencil" else ("tflops", "TFLOP/s")
     points = [row for row in rows if row.get(metric)]
@@ -180,8 +161,8 @@ def _plot(path: Path, suite: str, target: str, rows: list[Row]) -> str:
         metric, unit, points = "median_ms", "Median host time (ms)", rows
     sizes = sorted({row["size"] for row in points}, key=_size_key)
     positions = {case: i for i, case in enumerate(dict.fromkeys(map(_case, points)))}
-    figure = Figure(figsize=(10, max(2.6, len(positions) * 0.32 + 1.5)), constrained_layout=True)
-    axis = figure.subplots()
+    fig = figure.Figure(figsize=(10, max(2.6, len(positions) * 0.32 + 1.5)), constrained_layout=True)
+    axis = fig.subplots()
     for i, size in enumerate(sizes):
         sample = [row for row in points if row["size"] == size]
         offset = (i - (len(sizes) - 1) / 2) * 0.65 / len(sizes)
@@ -200,16 +181,12 @@ def _plot(path: Path, suite: str, target: str, rows: list[Row]) -> str:
     axis.set_axisbelow(True)
     axis.grid(axis="x", alpha=0.25)
     axis.legend(title="Size", loc="center left", bbox_to_anchor=(1, 0.5), frameon=False, fontsize=8)
-    figure.savefig(path, dpi=140)
+    fig.savefig(path, dpi=140)
     return unit
 
 
 def _gemm_deltas(rows: list[Row]) -> str:
-    """Compare only matched host measurements from the two GEMM launch paths.
-
-    :param rows: Representative GEMM cases.
-    :return: Signed median differences, if available.
-    """
+    """Compare host medians only when both GEMM launch paths used the same variant, size and route."""
     pairs: dict[tuple[str, str, str], dict[str, float]] = {}
     for row in rows:
         key = row["variant"], row["size"], row["route"]
@@ -296,8 +273,10 @@ def _report(output: Path, suite: str, metadata: dict[str, Any], rows: list[Row])
     sections = [
         f"# {_TITLES[suite]} — {target}",
         f"**Setup.** {setup} {timing}",
-        f"Largest measured size per case ({size}). [Recorded rows](../{suite}_summary.csv) may be partial; "
-        "check the run log for completion and test status.",
+        (
+            f"Largest measured size per case ({size}). [Recorded rows](../{suite}_summary.csv) may be partial; "
+            "check the run log for completion and test status."
+        ),
         _table(selected),
         f"![{unit} by measured case and size](measurements.png)",
         _notes(suite, selected),
@@ -308,7 +287,9 @@ def _report(output: Path, suite: str, metadata: dict[str, Any], rows: list[Row])
 def main() -> None:
     """Read one run directory and render only suites with timing data."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help="Directory with metadata.json and suite summaries")
+    parser.add_argument(
+        "--output", type=Path, required=True, help="Run directory containing metadata.json and the suite summary CSVs"
+    )
     output = parser.parse_args().output
     metadata_path = output / "metadata.json"
     if not metadata_path.is_file():

@@ -20,12 +20,14 @@ namespace dace {
 
     namespace blas {
 
+        // Program-state cache. Each CUDA stream owns a handle and a growable workspace.
         class CublasLt {
+            // Report the caller's row-major dimensions, not the transposed cuBLASLt problem.
             struct Call {
                 const char *preset;
                 std::int64_t M, N, K;
 
-                [[noreturn]] void fail(const char *operation, const std::string &status) const {
+                [[noreturn]] void fail(const char *operation, const char *status) const {
                     throw std::runtime_error(std::string("cuBLASLt ") + preset + " M=" + std::to_string(M) +
                                              ", N=" + std::to_string(N) + ", K=" + std::to_string(K) + ": " +
                                              operation + ": status=" + status + "; select dequant explicitly instead");
@@ -58,9 +60,9 @@ namespace dace {
                 }
 
                 ~Resources() {
-                    // Finalization can run with a different device current. Never throw from teardown.
+                    // Finalization may run on another device. Restore it without throwing from teardown.
                     int previous;
-                    bool restore = cudaGetDevice(&previous) == cudaSuccess && previous != device;
+                    const bool restore = cudaGetDevice(&previous) == cudaSuccess && previous != device;
                     if (restore)
                         cudaSetDevice(device);
                     if (workspace)
@@ -74,6 +76,7 @@ namespace dace {
                     if (bytes <= capacity)
                         return;
                     if (workspace) {
+                        // A failed resize must leave the next call with an empty workspace.
                         capacity = 0;
                         call.check(cudaFree(std::exchange(workspace, nullptr)), "cudaFree(workspace)");
                     }
@@ -94,8 +97,9 @@ namespace dace {
                 call.check(cudaGetDevice(&device), "cudaGetDevice");
                 // Unlike a stream pointer, the ID also distinguishes per-thread default streams.
                 call.check(cudaStreamGetId(stream, &id), "cudaStreamGetId");
+                // Insertions into std::map keep the returned reference valid after we release the lock.
                 std::lock_guard<std::mutex> lock(mutex_);
-                return streams_.try_emplace(std::make_pair(device, id), device, call).first->second;
+                return streams_.try_emplace({device, id}, device, call).first->second;
             }
 
         public:
@@ -105,41 +109,45 @@ namespace dace {
                         std::size_t workspace_bytes, cudaStream_t stream) {
                 const Call call{preset, M, N, K};
                 const bool fp4 = input_type == CUDA_R_4F_E2M1;
+                const bool fp8 = input_type == CUDA_R_8F_E4M3 || input_type == CUDA_R_8F_E5M2;
                 const bool mx = scale_mode == CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-                if (!(mx && (fp4 || input_type == CUDA_R_8F_E4M3 || input_type == CUDA_R_8F_E5M2)) &&
-                    !(fp4 && scale_mode == CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3))
+                const bool nvfp4 = fp4 && scale_mode == CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+                if (!nvfp4 && !(mx && (fp4 || fp8)))
                     call.fail("input type and scale mode", "NOT_SUPPORTED");
                 if (output_type != CUDA_R_32F && output_type != CUDA_R_16F && output_type != CUDA_R_16BF)
                     call.fail("output type", "NOT_SUPPORTED");
+
                 // MX needs complete 32-element blocks; a 16-byte NVFP4 row holds two 16-element blocks.
-                if (M <= 0 || N <= 0 || K <= 0 || K % 32 || N % (output_type == CUDA_R_32F ? 4 : 8))
+                constexpr std::uint32_t alignment = 16;
+                const int output_bytes = output_type == CUDA_R_32F ? 4 : 2;
+                if (M <= 0 || N <= 0 || K <= 0 || K % 32 || N % (alignment / output_bytes))
                     call.fail("shape",
                               "INVALID_VALUE (expected positive dimensions, K divisible by 32 and "
                               "a 16-byte aligned output row pitch)");
-                constexpr std::uint32_t alignment = 16;
-                for (const void *ptr : {a, sa, b, sb, static_cast<const void *>(c)})
+                for (const void *ptr : {a, sa, b, sb, static_cast<const void *>(c)}) {
                     if (!ptr || reinterpret_cast<std::uintptr_t>(ptr) % alignment)
                         call.fail("pointer alignment", "INVALID_VALUE (A, B, C and scales require 16-byte alignment)");
+                }
 
-                Resources &r = resources(stream, call);
+                auto &current = resources(stream, call);
                 if (fp4 && mx) {
-                    if (r.major != 10 || r.minor != 7)
+                    if (current.major != 10 || current.minor != 7)
                         call.fail("compute capability", "NOT_SUPPORTED (native MXFP4 requires 10.7)");
                     if (cublasLtGetVersion() < 131100)
                         call.fail("cuBLASLt version", "NOT_SUPPORTED (native MXFP4 requires cuBLAS 13.11 or later)");
-                } else if (r.major < 10) {
+                } else if (current.major < 10) {
                     call.fail("compute capability", "NOT_SUPPORTED (block scaling requires 10.0 or later)");
                 }
 
-                // Public in-place initializers keep all descriptors on the stack, including on partial failure.
+                // In-place descriptors need no cleanup if any of the calls below fail.
                 cublasLtMatmulDescOpaque_t op;
                 call.check(cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "cublasLtMatmulDescInit");
                 auto set = [&](cublasLtMatmulDescAttributes_t attr, auto value) {
                     call.check(cublasLtMatmulDescSetAttribute(&op, attr, &value, sizeof(value)),
                                "cublasLtMatmulDescSetAttribute");
                 };
-                // Column-major C^T = B A^T: swap both operands and their tiled scales. LD counts logical
-                // elements even for packed FP4. C and D share the output descriptor and buffer (beta = 0).
+                // Column-major C^T = B A^T: swap the operands and their scales. Leading dimensions
+                // count logical elements, even for packed FP4.
                 set(CUBLASLT_MATMUL_DESC_TRANSA, CUBLAS_OP_T);
                 set(CUBLASLT_MATMUL_DESC_TRANSB, CUBLAS_OP_N);
                 set(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, scale_mode);
@@ -159,26 +167,29 @@ namespace dace {
                            "cublasLtMatmulPreferenceSetAttribute(workspace)");
                 for (auto attr :
                      {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
-                      CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES})
+                      CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
                     call.check(cublasLtMatmulPreferenceSetAttribute(&pref, attr, &alignment, sizeof(alignment)),
                                "cublasLtMatmulPreferenceSetAttribute(alignment)");
+                }
 
                 // Serialize submissions sharing a workspace. Stream ordering protects its asynchronous use.
-                std::lock_guard<std::mutex> lock(r.mutex);
+                std::lock_guard<std::mutex> lock(current.mutex);
                 cublasLtMatmulHeuristicResult_t candidate;
                 int count;
-                call.check(
-                    cublasLtMatmulAlgoGetHeuristic(r.handle, &op, &lhs, &rhs, &out, &out, &pref, 1, &candidate, &count),
-                    "cublasLtMatmulAlgoGetHeuristic");
+                call.check(cublasLtMatmulAlgoGetHeuristic(current.handle, &op, &lhs, &rhs, &out, &out, &pref, 1,
+                                                          &candidate, &count),
+                           "cublasLtMatmulAlgoGetHeuristic");
                 if (count != 1)
                     call.fail("cublasLtMatmulAlgoGetHeuristic", "NO_ALGORITHM");
                 call.check(candidate.state, "cublasLtMatmulAlgoGetHeuristic candidate");
                 if (candidate.workspaceSize > limit)
                     call.fail("cublasLtMatmulAlgoGetHeuristic candidate", "WORKSPACE_LIMIT_EXCEEDED");
-                r.reserve(candidate.workspaceSize, call);
+                current.reserve(candidate.workspaceSize, call);
+
+                // With beta = 0, C and D share the output descriptor and buffer.
                 const float beta = 0;
-                call.check(cublasLtMatmul(r.handle, &op, &alpha, b, &lhs, a, &rhs, &beta, c, &out, c, &out,
-                                          &candidate.algo, r.workspace, candidate.workspaceSize, stream),
+                call.check(cublasLtMatmul(current.handle, &op, &alpha, b, &lhs, a, &rhs, &beta, c, &out, c, &out,
+                                          &candidate.algo, current.workspace, candidate.workspaceSize, stream),
                            "cublasLtMatmul");
             }
         };

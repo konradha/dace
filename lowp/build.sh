@@ -21,7 +21,7 @@ if [[ ! -f $root/dace/external/moodycamel/blockingconcurrentqueue.h ]]; then
     exit 1
 fi
 
-# Run DaCe directly from the integration checkout, including the tests and generated-code headers.
+# Install DaCe's dependencies, not DaCe itself. The tests and generated code use the checkout's headers.
 deps=$(python3 - "$root/pyproject.toml" <<'PY'
 import sys
 import tomllib

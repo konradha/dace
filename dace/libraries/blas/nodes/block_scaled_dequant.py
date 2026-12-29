@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 
 def _device_matrices(sdfg: SDFG, decode: SDFGState, names: dict[str, str]) -> None:
-    """Stage just the host matrices on the GPU, updating the connector-to-buffer mapping in ``names``."""
+    """Point ``names`` at device buffers and upload the inputs that reside on the host."""
     upload = None
     for connector in names:
         desc = sdfg.arrays[connector]
@@ -32,10 +32,11 @@ def _device_matrices(sdfg: SDFG, decode: SDFGState, names: dict[str, str]) -> No
         blas_helpers.check_access(dtypes.ScheduleType.Default, desc)
         name, _ = sdfg.add_transient(connector + "_gpu", desc.shape, desc.dtype, storage=dtypes.StorageType.GPU_Global)
         names[connector] = name
-        if connector != "_c":
-            if upload is None:
-                upload = sdfg.add_state_before(decode, "upload")
-            upload.add_nedge(upload.add_read(connector), upload.add_write(name), Memlet(connector))
+        if connector == "_c":
+            continue  # GEMM overwrites C.
+        if upload is None:
+            upload = sdfg.add_state_before(decode, "upload")
+        upload.add_nedge(upload.add_read(connector), upload.add_write(name), Memlet(connector))
 
 
 def _decode_operands(
@@ -45,25 +46,34 @@ def _decode_operands(
     schedule: dtypes.ScheduleType,
     storage: dtypes.StorageType,
 ) -> None:
-    """Unpack the logical K dimension and apply one scale per block in two independent maps."""
+    """Unpack and scale each operand in a separate map over its logical elements."""
+    sdfg = state.sdfg
     fmt = FORMATS[node.preset]
     elements = f"__dace_{node.preset}_elements"
     scales = f"__dace_{node.preset}_scales"
-    # Index the tables with the stored byte even for typed FP8: numerical conversion would lose the code.
-    byte = "reinterpret_cast<const unsigned char &>(__packed)"
-    code = code_expr(node.preset, byte, "__k", node.fp4_low_nibble_first)
-    scale = "reinterpret_cast<const unsigned char &>(__scale)"
-    body = f"__out = {elements}[{code}] * {scales}[{scale}];"
     gpu = schedule == dtypes.ScheduleType.GPU_Device
     qualifier = "__device__" if gpu else "static"
     tables = (
         f"{qualifier} {cpp_table(elements, decode_table(node.preset))}\n"
         f"{qualifier} {cpp_table(scales, scale_table(node.preset))}"
     )
+
+    # Read the stored bits, not the numerical value of a typed FP8 input.
+    byte = "reinterpret_cast<const unsigned char &>(__packed)"
+    code = code_expr(node.preset, byte, "__k", node.fp4_low_nibble_first)
+    scale = "reinterpret_cast<const unsigned char &>(__scale)"
+    body = f"__out = {elements}[{code}] * {scales}[{scale}];"
+    if gpu:
+        # Keep one copy per preset, not a dynamically indexed local array per GPU thread.
+        guard = f"DACE_DEQUANT_{node.preset.upper()}_TABLES"
+        tables = f"#ifndef {guard}\n#define {guard}\n{tables}\n#endif"
+    else:
+        body = f"{tables}\n{body}"
+
     for operand in ("_a", "_b"):
-        rows, width = state.sdfg.arrays[operand].shape
+        rows, width = sdfg.arrays[operand].shape
         k = width * fmt.packing
-        decoded, _ = state.sdfg.add_transient(operand + "_decoded", [rows, k], dtypes.float32, storage=storage)
+        decoded, _ = sdfg.add_transient(operand + "_decoded", [rows, k], dtypes.float32, storage=storage)
         tasklet, _, _ = state.add_mapped_tasklet(
             "dequantize" + operand,
             {"__r": f"0:{rows}", "__k": f"0:{k}"},
@@ -71,22 +81,18 @@ def _decode_operands(
                 "__packed": Memlet(f"{names[operand]}[__r, __k // {fmt.packing}]"),
                 "__scale": Memlet(f"{names[operand + '_scale']}[__r, __k // {fmt.block_size}]"),
             },
-            body if gpu else f"{tables}\n{body}",
+            body,
             {"__out": Memlet(f"{decoded}[__r, __k]")},
             schedule=schedule,
             language=dtypes.Language.CPP,
             external_edges=True,
         )
         if gpu:
-            # A dynamically indexed local array would put a copy in every GPU thread's local memory.
-            guard = f"DACE_DEQUANT_{node.preset.upper()}_TABLES"
-            tasklet.code_global = properties.CodeBlock(
-                f"#ifndef {guard}\n#define {guard}\n{tables}\n#endif", dtypes.Language.CPP
-            )
+            tasklet.code_global = properties.CodeBlock(tables, dtypes.Language.CPP)
 
 
 def _gemm(node: BlockScaledMatMul, gpu: bool) -> Gemm:
-    """Use the normal CPU GEMM default, but explicitly request a full-precision device BLAS on GPU."""
+    """Multiply the decoded rows as ``A @ B.T`` with the CPU default or full-precision GPU BLAS."""
     gemm = Gemm("decoded_product", location=node.location, transB=True)
     if gpu:
         backend = common.get_gpu_backend()
@@ -108,7 +114,7 @@ def _gemm(node: BlockScaledMatMul, gpu: bool) -> Gemm:
 
 @library.expansion
 class ExpandBlockScaledMatMulDequant(ExpandTransformation):
-    """Two FP32 decode maps, a GEMM and, when needed, one FP32 scale and output conversion."""
+    """Decode both operands to FP32, multiply with GEMM, then scale and convert the result if needed."""
 
     environments: list[type] = []
 
@@ -121,8 +127,8 @@ class ExpandBlockScaledMatMulDequant(ExpandTransformation):
         if is_devicelevel_gpu(parent_sdfg, parent_state, node):
             raise ValueError(f"{node.label}: dequant cannot call GPU BLAS from inside a GPU kernel")
         if "_alpha" in node.in_connectors:
-            alpha_data = sdutil.in_edge_with_name(node, parent_state, "_alpha").data.data
-            if not dtypes.can_access(dtypes.ScheduleType.Default, parent_sdfg.arrays[alpha_data].storage):
+            alpha_desc = sdutil.in_desc_with_name(node, parent_state, parent_sdfg, "_alpha")
+            if not dtypes.can_access(dtypes.ScheduleType.Default, alpha_desc.storage):
                 raise ValueError(f"{node.label}: dequant requires a host scalar for _alpha")
 
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
@@ -137,7 +143,7 @@ class ExpandBlockScaledMatMulDequant(ExpandTransformation):
             _device_matrices(sdfg, decode, names)
         _decode_operands(node, decode, names, schedule, storage)
 
-        # Accumulate directly into an FP32 destination, including when scaling it in place afterwards.
+        # Only a narrower output needs an extra FP32 buffer. Scale an FP32 result in place.
         output = names["_c"]
         desc = sdfg.arrays[output]
         result = output
@@ -176,14 +182,17 @@ class ExpandBlockScaledMatMulDequant(ExpandTransformation):
 
     @staticmethod
     def postprocessing(sdfg: SDFG, state: SDFGState, expansion: nodes.NestedSDFG) -> None:
-        """Reserve GEMM's tasklet connector names after the block node's edges have been transferred."""
+        """Avoid shadowing the vendor GEMM tasklet's connectors in the nested SDFG."""
         from dace.sdfg.dealias import names_in_subtree  # Avoid the BLAS import during SDFG initialization.
 
-        # Vendor GEMM expands in this same scope to a tasklet with connectors _a, _b, _c. The outer
-        # matrices initially need those names for expansion, but must not shadow the tasklet connectors.
+        # The block node needs these names until expansion transfers its edges to the nested SDFG.
         nested = expansion.sdfg
-        taken = names_in_subtree(nested) | set(sdfg.arrays)
-        renames = {name: find_new_name(name + "_matrix", taken) for name in ("_a", "_b", "_c") if name in nested.arrays}
+        conflicts = [name for name in ("_a", "_b", "_c") if name in nested.arrays]
+        if not conflicts:
+            return
+        taken = names_in_subtree(nested)
+        taken.update(sdfg.arrays)
+        renames = {name: find_new_name(name + "_matrix", taken) for name in conflicts}
         replace_datadesc_names(nested, renames)
         expansion.in_connectors = {renames.get(c, c): t for c, t in expansion.in_connectors.items()}
         expansion.out_connectors = {renames.get(c, c): t for c, t in expansion.out_connectors.items()}

@@ -14,14 +14,21 @@ import numpy as np
 import pytest
 
 import dace
+import dace.libraries.standard as std
 from dace import dtypes
-from dace.frontend.python.parser import DaceProgram
+from dace.frontend.python import parser
 
 # (typeclass, ml_dtypes scalar, byte width, ctype string, raw-view numpy dtype)
 LOWP = [
     (dace.bfloat16, ml_dtypes.bfloat16, 2, "dace::bfloat16", np.uint16),
     (dace.float8_e4m3fn, ml_dtypes.float8_e4m3fn, 1, "dace::float8_e4m3fn", np.uint8),
     (dace.float8_e5m2, ml_dtypes.float8_e5m2, 1, "dace::float8_e5m2", np.uint8),
+]
+LOWP_TYPES = [tc for tc, *_ in LOWP]
+
+# FP8 supports device copies, but only bfloat16 has device arithmetic.
+ARITHMETIC_CASES = [(tc, scalar, "cpu") for tc, scalar, *_ in LOWP] + [
+    pytest.param(dace.bfloat16, ml_dtypes.bfloat16, "gpu", marks=pytest.mark.gpu),
 ]
 
 # A spread that hits normals, subnormals, sign, and the overflow edges of each format.
@@ -106,31 +113,30 @@ def test_numpy_roundtrip_and_compute(tc, scalar, nbytes, ctype, raw):
     np.testing.assert_array_equal(out.view(raw), expected.view(raw))
 
 
-ARITHMETIC_CASES = [(tc, scalar, "cpu") for tc, scalar, *_ in LOWP] + [
-    pytest.param(dace.bfloat16, ml_dtypes.bfloat16, "gpu", marks=pytest.mark.gpu),
-]
-
-
-def _check_arithmetic(program: DaceProgram, a: np.ndarray, b: np.ndarray, target: str) -> None:
-    """Check inferred types before simplification, then compare every result with NumPy on the same inputs."""
+def _check_arithmetic(program: parser.DaceProgram, a: np.ndarray, b: np.ndarray, target: str) -> None:
+    """Check inferred types before simplification and compare the compiled results bit for bit with NumPy."""
     expected = program.f(a, b)
     sdfg = program.to_sdfg(simplify=False)
     sdfg.name = f"{sdfg.name}_{a.dtype.name}_{target}"
+
+    # Simplification can remove a transient that was incorrectly promoted to float32.
     for name, desc in sdfg.arrays.items():
         if desc.transient:
-            assert desc.dtype.as_numpy_dtype() in (a.dtype, np.dtype(np.bool_)), name
+            assert desc.dtype.as_numpy_dtype() in (a.dtype, np.bool_), name
     for i, ref in enumerate(expected):
-        dtype = np.dtype(np.bool_) if ref.dtype == np.bool_ else a.dtype
-        assert sdfg.arrays[f"__return_{i}"].dtype.as_numpy_dtype() == dtype, i
+        name = f"__return_{i}"
+        dtype = np.bool_ if ref.dtype == np.bool_ else a.dtype
+        assert sdfg.arrays[name].dtype.as_numpy_dtype() == dtype, name
 
     sdfg.simplify()
     if target == "gpu":
         sdfg.apply_gpu_transformations()
     results = sdfg(a=a, b=b)
     for i, (actual, ref) in enumerate(zip(results, expected, strict=True)):
-        assert actual.dtype == ref.dtype, i
-        # Compare bits so a zero with the wrong sign cannot pass.
-        np.testing.assert_array_equal(actual.view(np.uint8), ref.view(np.uint8), err_msg=f"result {i}")
+        result = f"{sdfg.name} result {i}"
+        assert actual.dtype == ref.dtype, result
+        # Comparing values would miss the sign of a zero quotient or remainder.
+        np.testing.assert_array_equal(actual.view(np.uint8), ref.view(np.uint8), err_msg=result)
 
 
 @pytest.mark.parametrize("tc,scalar,target", ARITHMETIC_CASES)
@@ -167,16 +173,15 @@ def test_lowp_arithmetic(tc: dtypes.typeclass, scalar: type, target: str) -> Non
 
 @pytest.mark.parametrize("tc,scalar,target", ARITHMETIC_CASES)
 def test_lowp_divmod(tc: dtypes.typeclass, scalar: type, target: str) -> None:
-    """Floor division and remainder must round independently and follow the divisor's sign for exact remainders."""
+    """Round quotient and remainder independently, including the sign of exact zeros."""
     # In E4M3, 64 // 3 rounds from 21 to 20. Reusing that quotient would give 4 instead of 1 for 64 % 3.
-    dividends = [64, -64, 64, -64, 6, -6, 0.0, -0.0, 1.5, -1.5]
-    divisors = [3, 3, -3, -3, -3, 3, -2, 2, -2, 2]
+    pairs = [(64, 3), (-64, 3), (64, -3), (-64, -3)]
+    # A zero remainder takes the divisor's sign; a zero quotient takes the sign of the division.
+    pairs.extend([(6, -3), (-6, 3), (0.0, -2), (-0.0, 2), (1.5, -2), (-1.5, 2)])
     if tc is not dace.float8_e4m3fn:
         # A quotient too large to represent exactly even in bf16, and 1 // -inf == -1, not floor(-0.0).
-        dividends.extend([1024, 1])
-        divisors.extend([3, -np.inf])
-    a = np.array(dividends, dtype=scalar)
-    b = np.array(divisors, dtype=scalar)
+        pairs.extend([(1024, 3), (1, -np.inf)])
+    a, b = (np.array(values, dtype=scalar) for values in zip(*pairs))
 
     @dace.program
     def division(a: tc[a.size], b: tc[b.size]):
@@ -221,7 +226,6 @@ def test_openmp_reduction_bf16():
     # Forces the OpenMP Reduce expansion, which emits `reduction(+: out)` over dace::bfloat16 and so
     # needs the `declare reduction` the runtime header provides. N <= 256 keeps a bf16 sum of ones
     # exact under any thread split, so the result is asserted with zero tolerance.
-    from dace.libraries.standard.nodes.reduce import Reduce
 
     N = 128
 
@@ -230,7 +234,7 @@ def test_openmp_reduction_bf16():
         r[0] = np.sum(a)
 
     sdfg = red.to_sdfg(simplify=True)
-    reduces = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, Reduce)]
+    reduces = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, std.Reduce)]
     assert reduces, "expected a Reduce node to force the OpenMP expansion"
     for n in reduces:
         n.implementation = "OpenMP"
@@ -241,7 +245,7 @@ def test_openmp_reduction_bf16():
     assert float(r[0]) == float(N)
 
 
-@pytest.mark.parametrize("tc", [tc for tc, *_ in LOWP])
+@pytest.mark.parametrize("tc", LOWP_TYPES)
 def test_lowp_finite_bounds(tc: dtypes.typeclass) -> None:
     """Check finite bounds independently of the identities used for reductions."""
     info = ml_dtypes.finfo(tc.type)
@@ -249,38 +253,35 @@ def test_lowp_finite_bounds(tc: dtypes.typeclass) -> None:
     assert float(dtypes.max_value(tc)) == float(info.max)
 
 
-@pytest.mark.parametrize("tc", [tc for tc, *_ in LOWP])
+@pytest.mark.parametrize("tc", LOWP_TYPES)
 @pytest.mark.parametrize("force_openmp", [False, True], ids=["default", "OpenMP"])
 def test_lowp_extrema_reductions(tc: dtypes.typeclass, force_openmp: bool) -> None:
     """Compare compiled CPU min and max with NumPy for each low-precision format."""
-    from dace.libraries.standard.nodes.reduce import Reduce
-
+    # A zero initializer would skew the minimum of positive inputs or the maximum of negative ones.
     positive = np.array([3, 5, 0.5, 2, 8, 1, 4, 6], dtype=tc.type)
-    N = positive.size
+    cases = [positive, -positive]
+    if tc is not dace.float8_e4m3fn:
+        # Only uniform infinities expose a finite seed for min(+inf) or max(-inf).
+        cases.extend([np.full_like(positive, np.inf), np.full_like(positive, -np.inf)])
 
     @dace.program
-    def extrema(a: tc[N], lo: tc[1], hi: tc[1]):
+    def extrema(a: tc[positive.size], lo: tc[1], hi: tc[1]):
         lo[0] = np.min(a)
         hi[0] = np.max(a)
 
     sdfg = extrema.to_sdfg(simplify=True)
     sdfg.name = f"extrema_{tc.to_string()}_{'openmp' if force_openmp else 'default'}"
     if force_openmp:
-        reduces = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, Reduce)]
+        reduces = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, std.Reduce)]
         assert len(reduces) == 2, "expected both min and max to use Reduce nodes"
         for node in reduces:
             node.implementation = "OpenMP"
     compiled = sdfg.compile()
 
-    cases = [positive, -positive]
-    if tc is not dace.float8_e4m3fn:
-        # Only uniform infinities expose a finite seed for min(+inf) or max(-inf).
-        cases.extend([np.full_like(positive, np.inf), np.full_like(positive, -np.inf)])
-
+    lo = np.zeros(1, dtype=tc.type)
+    hi = np.zeros(1, dtype=tc.type)
     for a in cases:
         expected_min, expected_max = np.min(a), np.max(a)
-        lo = np.zeros(1, dtype=tc.type)
-        hi = np.zeros(1, dtype=tc.type)
         compiled(a=a, lo=lo, hi=hi)
         assert float(lo[0]) == float(expected_min)
         assert float(hi[0]) == float(expected_max)
@@ -304,16 +305,4 @@ def test_gpu_cpu_compute_equivalence_bf16():
 
 
 if __name__ == "__main__":
-    for args in LOWP:
-        test_typeclass_registered(*args)
-        test_descriptor_serialization_roundtrip(*args)
-        test_numpy_roundtrip_and_compute(*args)
-        test_lowp_arithmetic(args[0], args[1], "cpu")
-        test_lowp_divmod(args[0], args[1], "cpu")
-    test_sdfg_serialization_roundtrip()
-    test_openmp_reduction_bf16()
-    for tc, *_ in LOWP:
-        test_lowp_finite_bounds(tc)
-        test_lowp_extrema_reductions(tc, force_openmp=False)
-        test_lowp_extrema_reductions(tc, force_openmp=True)
-    print("fp8/bf16 dtype tests passed")
+    raise SystemExit(pytest.main([__file__]))

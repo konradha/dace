@@ -27,12 +27,12 @@ extern "C" int direct_create(Handle *handle) {
 
 extern "C" int direct_setup(Handle handle, Stream stream) {
 #ifdef LOWP_HIP
-    auto status = hipblasSetStream(handle, stream);
+    const auto status = hipblasSetStream(handle, stream);
     if (status != HIPBLAS_STATUS_SUCCESS)
         return status;
     return hipblasSetPointerMode(handle, HIPBLAS_POINTER_MODE_DEVICE);
 #else
-    auto status = cublasSetStream(handle, stream);
+    const auto status = cublasSetStream(handle, stream);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
     return cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_DEVICE);
@@ -45,12 +45,14 @@ extern "C" int direct_gemm(Handle handle, int n, int bf16, int trans_b, const fl
                            const void *b, float *c) {
 #ifdef LOWP_HIP
     const auto type = bf16 ? HIP_R_16BF : HIP_R_32F;
-    return hipblasGemmEx(handle, trans_b ? HIPBLAS_OP_T : HIPBLAS_OP_N, HIPBLAS_OP_N, n, n, n, scales, b, type, n, a,
-                         type, n, scales + 1, c, HIP_R_32F, n, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+    const auto op_b = trans_b ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+    return hipblasGemmEx(handle, op_b, HIPBLAS_OP_N, n, n, n, scales, b, type, n, a, type, n, scales + 1, c, HIP_R_32F,
+                         n, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
 #else
     const auto type = bf16 ? CUDA_R_16BF : CUDA_R_32F;
-    return cublasGemmEx(handle, trans_b ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, scales, b, type, n, a, type,
-                        n, scales + 1, c, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    const auto op_b = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+    return cublasGemmEx(handle, op_b, CUBLAS_OP_N, n, n, n, scales, b, type, n, a, type, n, scales + 1, c, CUDA_R_32F,
+                        n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 #endif
 }
 

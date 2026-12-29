@@ -8,10 +8,10 @@ reuse of neighbors and no write allocation. It is not a hardware traffic counter
 """
 
 import argparse
+import functools
 import json
-from functools import partial
+import statistics
 from pathlib import Path
-from statistics import median
 from typing import Any
 
 import common
@@ -20,7 +20,6 @@ import numpy as np
 from stencil_kernels import COEFFICIENTS, FIELDS, ICON, METRICS, SEVEN, SIDE, TRIAD, build
 
 import dace
-from dace.config import Config
 
 Fields = dict[str, np.ndarray]
 # Bound the host scratch space for references and range checks independently of problem size.
@@ -28,12 +27,10 @@ SLAB = 64
 
 
 def _inputs(kernel: str, size: int, metrics: Path | None) -> tuple[Fields, str]:
-    """Generate reproducible FP64 fields, optionally using a local ICON metric pair.
+    """Return reproducible C-contiguous fields and their provenance.
 
-    :param kernel: Kernel to initialize.
-    :param size: Number of output planes.
-    :param metrics: Local NPZ with equally shaped ddxn_z_full and ddxt_z_full fields.
-    :returns: Owning C-contiguous inputs and the provenance of the static fields.
+    Triad uses FP32; the stencils start in FP64. For ICON, ``metrics`` may supply
+    equally shaped ``ddxn_z_full`` and ``ddxt_z_full`` fields in a local NPZ.
     """
     rng = np.random.default_rng(2026 + size)
     shape = (size, SIDE, SIDE)
@@ -53,26 +50,24 @@ def _inputs(kernel: str, size: int, metrics: Path | None) -> tuple[Fields, str]:
 
     # The upstream unit-test fixture itself uses random fields. Never identify it as real data.
     with np.load(metrics, allow_pickle=False) as archive:
-        original = None
+        original_shape = None
         for name in METRICS[ICON]:
             source = archive[name]
             if not source.size or not np.issubdtype(source.dtype, np.floating) or not np.isfinite(source).all():
                 raise ValueError(f"Expected a nonempty finite floating point field: {name}")
-            if original is not None and source.shape != original:
+            if original_shape is not None and source.shape != original_shape:
                 raise ValueError("ICON metric shapes differ")
-            original = source.shape
+            original_shape = source.shape
             fields[name] = np.empty(shape, dtype=np.float64)
             # Flat assignment repeats a small field, or takes a prefix of a large field.
             fields[name].flat = source.ravel()
-    return fields, f"local metrics {metrics} shape={original} (cyclic prefix), synthetic velocities"
+    return fields, f"local metrics {metrics} shape={original_shape} (cyclic prefix), synthetic velocities"
 
 
 def _ranges(source: np.ndarray, stored: np.ndarray) -> dict[str, int]:
-    """Distinguish source values outside the normal range from actual conversion outcomes.
+    """Count out-of-range FP32 inputs separately from actual FP16 or BF16 conversion outcomes.
 
-    :param source: FP32 field before conversion.
-    :param stored: Corresponding half or BF16 field.
-    :returns: Counts over all points, excluding exact source zeros from underflow.
+    Exact source zeros do not count as underflow.
     """
     info = ml_dtypes.finfo(stored.dtype)
     tiny, largest = float(info.tiny), float(info.max)
@@ -91,19 +86,10 @@ def _ranges(source: np.ndarray, stored: np.ndarray) -> dict[str, int]:
 def _convert(
     fields: Fields, kernel: str, narrow: dace.typeclass, args: argparse.Namespace, case: dict[str, Any]
 ) -> Fields:
-    """Measure only the one-time host conversion, not allocation or device transfer.
-
-    :param fields: Full-width computation inputs.
-    :param kernel: Select the read-only fields to convert.
-    :param narrow: Storage precision.
-    :param args: Benchmark options.
-    :param case: Metadata shared with the kernel record.
-    :returns: Input arguments with full-size storage changed only for the selected fields.
-    """
+    """Narrow only the read-only metrics, timing host conversion without allocation or transfer."""
     buffers = {name: np.empty_like(fields[name], dtype=narrow.type) for name in METRICS[kernel]}
 
     def convert() -> None:
-        """Copy FP32 metrics into preallocated 16-bit host buffers."""
         for name, array in buffers.items():
             np.copyto(array, fields[name], casting="unsafe")
 
@@ -119,14 +105,9 @@ def _convert(
 
 
 def _reference(kernel: str, fields: Fields, start: int, stop: int, dtype: np.dtype) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate one slab from the exact stored inputs, widening only after loading a value.
+    """Evaluate output planes ``[start, stop)`` in NumPy, widening stored metrics to ``dtype`` on load.
 
-    :param kernel: Operation under test.
-    :param fields: Host input storage, including any narrowed arrays.
-    :param start: First output plane.
-    :param stop: Exclusive end plane.
-    :param dtype: Output and metric computation precision.
-    :returns: Rounded NumPy result and the sum of absolute product magnitudes for an FMA-aware bound.
+    Return the rounded result and the sum of absolute product magnitudes for the FMA-aware bound.
     """
     if kernel == SEVEN:
         u = fields["u"][start : stop + 2]
@@ -161,13 +142,10 @@ def _reference(kernel: str, fields: Fields, start: int, stop: int, dtype: np.dty
 
 
 def _check(kernel: str, fields: Fields, out: Any, reference: np.ndarray | None) -> tuple[float, float]:
-    """Gate timing on agreement with NumPy and accumulate errors without wide device staging.
+    """Check the synchronized result against NumPy one slab at a time before timing.
 
-    :param kernel: Operation under test.
-    :param fields: Inputs used by the compiled graph.
-    :param out: Resident result, already synchronized.
-    :param reference: FP64 NumPy output, populated by the FP64 run; omitted for triad.
-    :returns: Relative L2 and maximum absolute error against FP64 NumPy.
+    The FP64 run fills ``reference``; narrower runs reuse it for relative L2 and
+    maximum absolute errors. Triad uses its own NumPy result instead.
     """
     error_sq = norm_sq = maximum = 0.0
     info = np.finfo(out.dtype)
@@ -192,7 +170,8 @@ def _check(kernel: str, fields: Fields, out: Any, reference: np.ndarray | None) 
         norm_sq += np.einsum("ijk,ijk->", expected, expected)
     if not norm_sq and error_sq:
         raise ValueError("Nonzero output error against an all-zero reference")
-    return float(np.sqrt(error_sq / norm_sq)) if norm_sq else 0.0, maximum
+    relative = float(np.sqrt(error_sq / norm_sq)) if norm_sq else 0.0
+    return relative, maximum
 
 
 def _run(
@@ -227,9 +206,9 @@ def _run(
     case = dict(kernel=kernel, variant=variant, size=size, points=points, device=args.device, data_source=source)
     if narrow is not None:
         fields = _convert(fields, kernel, narrow, args, case)
-    graph = build(kernel, size, precision, narrow, args.device)
-    compiled = graph.compile()
-    dtype = graph.arrays["out"].dtype.type
+    sdfg = build(kernel, size, precision, narrow, args.device)
+    compiled = sdfg.compile()
+    dtype = sdfg.arrays["out"].dtype.type
     if args.device == "cpu":
         resident = fields
         out = np.full(shape, np.nan, dtype=dtype)
@@ -243,13 +222,13 @@ def _run(
         }
         out = cp.full(shape, np.nan, dtype=dtype)
         cp.cuda.runtime.deviceSynchronize()
-    call = partial(compiled.fast_call, *compiled.construct_arguments(**resident, out=out), do_gpu_check=True)
+    call = functools.partial(compiled.fast_call, *compiled.construct_arguments(**resident, out=out), do_gpu_check=True)
     call()
     if args.device != "cpu":
         cp.cuda.runtime.deviceSynchronize()
     relative, maximum = _check(kernel, fields, out, reference)
     samples = common.measure(call, args.device, args.repetitions)
-    ms = median(samples)
+    ms = statistics.median(samples)
     traffic = out.dtype.itemsize + sum(a.dtype.itemsize for a in fields.values())
     bandwidth = traffic * points / (ms * 1e6)
     common.record(
@@ -270,27 +249,25 @@ def _run(
 
 
 def _sweep(args: argparse.Namespace, kernel: str, size: int, triad: float, mi300a: bool) -> None:
-    """Validate FP64 first and reuse its reference across all variants of this problem.
+    """Reuse the FP64 reference across variants and compare bandwidth to the same-size FP32 triad.
 
-    :param args: Benchmark options.
-    :param kernel: Seven-point or ICON stencil.
-    :param size: Number of planes.
-    :param triad: Same-size FP32 triad GB/s.
-    :param mi300a: Enforce the Tuolumne performance stop before proceeding to ICON.
+    On Tuolumne (MI300A), stop before ICON if either seven-point storage type misses the speedup target.
     """
     fields, source = _inputs(kernel, size, args.metrics)
     reference = np.empty((size, SIDE, SIDE), dtype=np.float64)
-    _run(args, kernel, size, "fp64", None, fields, source, reference, triad)
+    run = functools.partial(_run, args, kernel, size, fields=fields, source=source, reference=reference, triad=triad)
+    run("fp64", None)
     # Release each FP64 field as it is converted, retaining only ICON's mixed-precision vn.
     vn = fields.get("vn")
     for name in fields:
         fields[name] = fields[name].astype(np.float32)
-    for precision in ("fp32", "mixed") if kernel == ICON else ("fp32",):
+    precisions = ("fp32", "mixed") if kernel == ICON else ("fp32",)
+    for precision in precisions:
         if precision == "mixed":
             fields["vn"] = vn
-        baseline, bandwidth = _run(args, kernel, size, precision, None, fields, source, reference, triad)
+        baseline, bandwidth = run(precision, None)
         for narrow in (dace.float16, dace.bfloat16):
-            ms, gb_s = _run(args, kernel, size, precision, narrow, fields, source, reference, triad, baseline)
+            ms, gb_s = run(precision, narrow, baseline=baseline)
             if mi300a and kernel == SEVEN and baseline / ms < 1.2:
                 raise RuntimeError(
                     f"MI300A seven-point size {size} {narrow.to_string()} speedup {baseline / ms:.3f}x < 1.2x. "
@@ -302,9 +279,10 @@ def _sweep(args: argparse.Namespace, kernel: str, size: int, triad: float, mi300
 def main() -> None:
     """Run the CPU smoke check or the complete CUDA/HIP benchmark from the checkout root."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", choices=("cpu", "cuda", "hip"), required=True)
+    parser.add_argument("--device", choices=common.DEVICES, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--sizes", nargs="+", type=int, help="Plane counts (default: 4096 8192 16384)")
+    default_sizes = " ".join(map(str, common.DEFAULT_SIZES))
+    parser.add_argument("--sizes", nargs="+", type=int, help=f"Plane counts (default: {default_sizes})")
     parser.add_argument("--repetitions", type=int)
     parser.add_argument("--smoke", action="store_true", help="Use small defaults and permit short runs")
     parser.add_argument("--metrics", type=Path, help="Local NPZ: ddxn_z_full and ddxt_z_full; otherwise synthetic")
@@ -312,20 +290,26 @@ def main() -> None:
     if args.device == "cpu":
         args.smoke = True
     if args.sizes is None:
-        args.sizes = [2] if args.smoke else [4096, 8192, 16384]
+        args.sizes = (2,) if args.smoke else common.DEFAULT_SIZES
     if args.repetitions is None:
-        args.repetitions = 2 if args.smoke else 30
+        args.repetitions = 2 if args.smoke else common.MIN_FULL_REPETITIONS
     if args.repetitions < 1 or min(args.sizes) < 1 or max(args.sizes) > 65535:
         parser.error("Require positive repetitions and 1 to 65535 planes (GPU grid z)")
-    if not args.smoke and (len(set(args.sizes)) < 3 or min(args.sizes) < 4096 or args.repetitions < 30):
-        parser.error("Full runs require three distinct sizes >= 4096 and at least 30 repetitions")
+    min_planes = min(common.DEFAULT_SIZES)
+    if not args.smoke and (
+        len(set(args.sizes)) < 3 or min(args.sizes) < min_planes or args.repetitions < common.MIN_FULL_REPETITIONS
+    ):
+        parser.error(
+            f"Full runs require three distinct sizes >= {min_planes} "
+            f"and at least {common.MIN_FULL_REPETITIONS} repetitions"
+        )
     mi300a = False
     if args.device != "cpu":
         import cupy as cp
 
         if bool(cp.cuda.runtime.is_hip) != (args.device == "hip"):
             parser.error("CuPy runtime does not match --device")
-        Config.set("compiler", "cuda", "backend", value=args.device)
+        dace.Config.set("compiler", "cuda", "backend", value=args.device)
         props = cp.cuda.runtime.getDeviceProperties(cp.cuda.runtime.getDevice())
         mi300a = "MI300A" in str(props["name"]).upper()
 

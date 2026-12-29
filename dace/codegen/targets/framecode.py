@@ -328,6 +328,7 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
         from dace.codegen.targets.cpp import mangle_dace_state_struct_name  # Avoid circular import
 
         fname = sdfg.name
+        sdfg_state_name = mangle_dace_state_struct_name(sdfg)
         params = sdfg.signature(arglist=self.arglist)
         paramnames = sdfg.signature(False, for_call=True, arglist=self.arglist)
         initparams = sdfg.init_signature(free_symbols=self.free_symbols(sdfg))
@@ -361,18 +362,16 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
         gpu_drain_call = ""
         # getattr: a user-registered code generator need not define target_name.
         if any(getattr(target, "target_name", None) == "cuda" for target in self._dispatcher.used_targets):
-            gpu_drain_decl = (
-                f"DACE_EXPORTED void __dace_gpu_drain_error({mangle_dace_state_struct_name(fname)} *__state);\n"
-            )
+            gpu_drain_decl = f"DACE_EXPORTED void __dace_gpu_drain_error({sdfg_state_name} *__state);\n"
             gpu_drain_call = "    __dace_gpu_drain_error(__state);\n"
 
         program_call = f"__program_{fname}_internal(__state{paramnames_comma});"
         if self._catch_exceptions:
-            # Keep the exported void ABI. The message belongs to this state and remains valid
-            # after the exception is destroyed. Even an empty what() must report a failure.
+            # Keep __program void. Copy what() into the state before the exception goes out of scope.
+            # Only nullptr means success, and the next invocation resets the flag, not the query.
             callsite_stream.write(
                 f"""
-DACE_EXPORTED const char *__dace_native_error({mangle_dace_state_struct_name(fname)} *__state)
+DACE_EXPORTED const char *__dace_native_error({sdfg_state_name} *__state)
 {{
     return __state->__dace_has_error ? __state->__dace_error_message.c_str() : nullptr;
 }}""",
@@ -388,7 +387,7 @@ DACE_EXPORTED const char *__dace_native_error({mangle_dace_state_struct_name(fna
 
         callsite_stream.write(
             f"""
-{gpu_drain_decl}DACE_EXPORTED void __program_{fname}({mangle_dace_state_struct_name(fname)} *__state{params_comma})
+{gpu_drain_decl}DACE_EXPORTED void __program_{fname}({sdfg_state_name} *__state{params_comma})
 {{
 {gpu_drain_call}    {program_call}
 }}""",
@@ -398,18 +397,18 @@ DACE_EXPORTED const char *__dace_native_error({mangle_dace_state_struct_name(fna
         for target in self._dispatcher.used_targets:
             if target.has_initializer:
                 callsite_stream.write(
-                    f"DACE_EXPORTED int __dace_init_{target.target_name}({mangle_dace_state_struct_name(sdfg)} *__state{initparams_comma});\n",
+                    f"DACE_EXPORTED int __dace_init_{target.target_name}({sdfg_state_name} *__state{initparams_comma});\n",
                     sdfg,
                 )
             if target.has_finalizer:
                 callsite_stream.write(
-                    f"DACE_EXPORTED int __dace_exit_{target.target_name}({mangle_dace_state_struct_name(sdfg)} *__state);\n",
+                    f"DACE_EXPORTED int __dace_exit_{target.target_name}({sdfg_state_name} *__state);\n",
                     sdfg,
                 )
 
         callsite_stream.write(
             f"""
-DACE_EXPORTED {mangle_dace_state_struct_name(sdfg)} *__dace_init_{sdfg.name}({initparams})
+DACE_EXPORTED {sdfg_state_name} *__dace_init_{sdfg.name}({initparams})
 {{""",
             sdfg,
         )
@@ -422,7 +421,7 @@ DACE_EXPORTED {mangle_dace_state_struct_name(sdfg)} *__dace_init_{sdfg.name}({in
         callsite_stream.write(
             f"""
     int __result = 0;
-    {mangle_dace_state_struct_name(sdfg)} *__state = new {mangle_dace_state_struct_name(sdfg)}();""",
+    {sdfg_state_name} *__state = new {sdfg_state_name}();""",
             sdfg,
         )
 
@@ -476,7 +475,7 @@ DACE_EXPORTED {mangle_dace_state_struct_name(sdfg)} *__dace_init_{sdfg.name}({in
     return __state;
 }}
 
-DACE_EXPORTED int __dace_exit_{sdfg.name}({mangle_dace_state_struct_name(sdfg)} *__state)
+DACE_EXPORTED int __dace_exit_{sdfg.name}({sdfg_state_name} *__state)
 {{
 """,
             sdfg,

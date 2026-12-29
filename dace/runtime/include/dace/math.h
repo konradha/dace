@@ -222,7 +222,7 @@ DACE_HALF_MIXED_ASSIGN_OP(*)
 DACE_HALF_MIXED_ASSIGN_OP(/)
 #undef DACE_HALF_MIXED_ASSIGN_OP
 
-// A half paired with a built-in in a binary function follows the operators above: promote it to float.
+// Both the global and dace::math overloads promote a CUDA half paired with a built-in to float.
 #define DACE_HALF_MIXED_BINARY(NAME)                                                  \
     template <typename T, std::enable_if_t<std::is_arithmetic<T>::value> * = nullptr> \
     DACE_HDFI auto NAME(const dace::float16 &a, const T &b) {                         \
@@ -301,7 +301,6 @@ DACE_HALF_BINARY(fdim)
 DACE_HALF_BINARY(copysign)
 #undef DACE_HALF_UNARY
 #undef DACE_HALF_BINARY
-#undef DACE_HALF_MIXED_BINARY
 #undef DACE_NATIVE_ONLY
 #endif
 
@@ -368,14 +367,15 @@ namespace dace::detail {
         std::is_same_v<T, bfloat16> || std::is_same_v<T, float8_e4m3fn> || std::is_same_v<T, float8_e5m2>;
 #endif
 
-    // Keep the sign of exact zeros even under -fno-signed-zeros. A quotient takes the XOR
+    // Set the sign of +0 or +inf even under -fno-signed-zeros. A quotient takes the XOR
     // of the operand signs; a remainder takes just the divisor's sign.
     static DACE_HDFI float with_sign(float magnitude, float a, float b = 0.0f) {
+        constexpr uint32_t sign_mask = 0x80000000u;
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-        const uint32_t sign = (__float_as_uint(a) ^ __float_as_uint(b)) & 0x80000000u;
+        const uint32_t sign = (__float_as_uint(a) ^ __float_as_uint(b)) & sign_mask;
         return __uint_as_float(__float_as_uint(magnitude) | sign);
 #else
-        const uint32_t sign = (std::bit_cast<uint32_t>(a) ^ std::bit_cast<uint32_t>(b)) & 0x80000000u;
+        const uint32_t sign = (std::bit_cast<uint32_t>(a) ^ std::bit_cast<uint32_t>(b)) & sign_mask;
         return std::bit_cast<float>(std::bit_cast<uint32_t>(magnitude) | sign);
 #endif
     }
@@ -391,8 +391,10 @@ static DACE_HDFI void py_divmod(const T &numerator, const T &denominator, T &quo
         quotient = (a == 0.0f || std::isnan(a)) ? remainder : T(dace::detail::with_sign(inf, a, b));
         return;
     }
+
     float mod = std::fmod(a, b);
     float div = (a - mod) / b;
+    // fmod truncates toward zero. Python floors, so a nonzero remainder has the divisor's sign.
     if (mod != 0.0f && ((mod < 0.0f) != (b < 0.0f))) {
         mod += b;
         div -= 1.0f;
@@ -400,21 +402,21 @@ static DACE_HDFI void py_divmod(const T &numerator, const T &denominator, T &quo
     remainder = mod == 0.0f ? T(dace::detail::with_sign(0.0f, b)) : T(mod);
     if (div == 0.0f) {
         quotient = T(dace::detail::with_sign(0.0f, a, b));
-    } else {
-        // The division above is mathematically integral but can round just below that integer.
-        const float integral = std::floor(div);
-        quotient = T(div - integral > 0.5f ? integral + 1.0f : integral);
+        return;
     }
+
+    // The division above is mathematically integral but can round just below that integer.
+    const float integral = std::floor(div);
+    quotient = T(div - integral > 0.5f ? integral + 1.0f : integral);
 }
 
+// Computes Python floor division
 template <typename T, std::enable_if_t<dace::detail::lowp_divmod_v<T>> * = nullptr>
 static DACE_HDFI T py_floor(const T &numerator, const T &denominator) {
     T quotient, remainder;
     py_divmod(numerator, denominator, quotient, remainder);
     return quotient;
 }
-
-// Computes Python floor division
 template <typename T, std::enable_if_t<std::is_integral<T>::value> * = nullptr>
 static DACE_CONSTEXPR DACE_HDFI T py_floor(const T &numerator, const T &denominator) {
     return int_floor_ni(numerator, denominator);
@@ -824,11 +826,6 @@ namespace dace {
         static DACE_HDFI dace::float16 pow(const dace::float16 &a, const dace::float16 &b) {
             return dace::float16(std::pow(float(a), float(b)));
         }
-#if defined(__CUDACC__) || defined(__HIPCC__)
-        static DACE_HDFI dace::bfloat16 pow(const dace::bfloat16 &a, const dace::bfloat16 &b) {
-            return dace::bfloat16(std::pow(float(a), float(b)));
-        }
-#endif
 
         template <typename T, typename std::enable_if<std::is_integral<T>::value>::type * = nullptr>
         DACE_CONSTEXPR DACE_HDFI T ifloor(const T &a) {
@@ -1002,35 +999,24 @@ namespace dace {
 #undef DACE_MATH_UNARY_HALF
 #undef DACE_MATH_UNARY_NATIVE
 
-#define DACE_MATH_BINARY_BF16(NAME)                                                          \
-    static DACE_HDFI dace::bfloat16 NAME(const dace::bfloat16 &a, const dace::bfloat16 &b) { \
-        return dace::bfloat16(std::NAME(float(a), float(b)));                                \
-    }
-        DACE_MATH_BINARY_BF16(atan2)
-        DACE_MATH_BINARY_BF16(fmod)
-        DACE_MATH_BINARY_BF16(hypot)
-#undef DACE_MATH_BINARY_BF16
-#endif
-
+#define DACE_MATH_BINARY_NATIVE(NAME, TYPE) \
+    static DACE_HDFI TYPE NAME(const TYPE &a, const TYPE &b) { return TYPE(std::NAME(float(a), float(b))); }
+        // float16 pow already has an overload alongside the generic pow above.
+        DACE_MATH_BINARY_NATIVE(pow, dace::bfloat16)
 #ifdef __CUDACC__
-        // The binary ones take ``(const T&, const T&)``, so a half beside a built-in deduces no ``T``.
-        // As with the operators, the half is promoted to float; half with half stays half.
-#define DACE_MATH_BINARY_HALF(NAME)                                                       \
-    static DACE_HDFI dace::float16 NAME(const dace::float16 &a, const dace::float16 &b) { \
-        return dace::float16(std::NAME(float(a), float(b)));                              \
-    }                                                                                     \
-    template <typename T, std::enable_if_t<std::is_arithmetic<T>::value> * = nullptr>     \
-    DACE_HDFI auto NAME(const dace::float16 &a, const T &b) {                             \
-        return std::NAME(float(a), b);                                                    \
-    }                                                                                     \
-    template <typename T, std::enable_if_t<std::is_arithmetic<T>::value> * = nullptr>     \
-    DACE_HDFI auto NAME(const T &a, const dace::float16 &b) {                             \
-        return std::NAME(a, float(b));                                                    \
-    }
+#define DACE_MATH_BINARY_HALF(NAME)               \
+    DACE_MATH_BINARY_NATIVE(NAME, dace::float16)  \
+    DACE_MATH_BINARY_NATIVE(NAME, dace::bfloat16) \
+    DACE_HALF_MIXED_BINARY(NAME)
+#else
+#define DACE_MATH_BINARY_HALF(NAME) DACE_MATH_BINARY_NATIVE(NAME, dace::bfloat16)
+#endif
         DACE_MATH_BINARY_HALF(atan2)
         DACE_MATH_BINARY_HALF(fmod)
         DACE_MATH_BINARY_HALF(hypot)
 #undef DACE_MATH_BINARY_HALF
+#undef DACE_MATH_BINARY_NATIVE
+#undef DACE_HALF_MIXED_BINARY
 #endif
     }  // namespace math
 

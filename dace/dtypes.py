@@ -647,8 +647,10 @@ _LOW_FLOAT_TYPES = {numpy.float16, ml_dtypes.bfloat16, ml_dtypes.float8_e4m3fn, 
 def result_type_of(lhs, *rhs):
     """
     Returns the largest between two or more types (dace.types.typeclass)
-    according to C semantics. Distinct FP8, FP16 and BF16 formats promote
-    to FP32, while mixing one of them with a boolean or integer preserves it.
+    according to C semantics.
+
+    Two different formats among FP8, FP16 and BF16 promote to FP32. Mixing
+    any of these formats with a boolean or integer keeps the floating-point type.
     """
     if len(rhs) == 0:
         rhs = None
@@ -710,9 +712,9 @@ def result_type_of(lhs, *rhs):
     if numpy.issubdtype(rhs_, numpy.integer):
         return lhs
 
-    # Equal types returned above. Widen every distinct low-float pair, not just ties
-    # in byte width, so folding e.g. both FP8 formats and FP16 is order-independent.
-    # A single low float outranks bool and fits in every wider real or complex type.
+    # Equal types returned above. Widening only on size ties would break associativity:
+    # combining the two FP8 formats first gives FP32, but folding FP16 into either
+    # FP8 first would give FP16 for the same three types.
     if lhs_ in _LOW_FLOAT_TYPES:
         if rhs_ in _LOW_FLOAT_TYPES:
             return float32

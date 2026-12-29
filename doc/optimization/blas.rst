@@ -44,9 +44,12 @@ setting:
 Block-scaled matrix multiplication
 ----------------------------------
 
-Inside a DaCe program, use ``blas.block_scaled_matmul`` with **already quantized** inputs. It overwrites
-``c`` with ``alpha * (A @ B.T)``, where ``A`` and ``B`` denote the decoded, scaled matrices. Store **B as
-[N, K]**, not [K, N]. For example, with 64 logical elements per row, MXFP4 needs 32 bytes and two scales per row:
+Use ``blas.block_scaled_matmul`` inside a DaCe program to multiply two **already quantized** matrices.
+The function overwrites ``c`` with ``alpha * (A @ B.T)``, where ``A`` and ``B`` are the decoded, scaled
+matrices. Store both operands by row: ``A`` has shape ``[M, K]`` and ``B`` has shape ``[N, K]``, not ``[K, N]``.
+
+For example, the following program multiplies three rows of ``A`` by five rows of ``B``. Each row has
+64 elements, which take 32 bytes and two scale bytes in MXFP4:
 
 .. code-block:: python
 
@@ -60,20 +63,24 @@ Inside a DaCe program, use ``blas.block_scaled_matmul`` with **already quantized
         blas.block_scaled_matmul(a, a_scale, b, b_scale, c, preset='mxfp4')
 
 Use the same preset for both operands. All arrays must be contiguous and row-major, without row padding.
-For an operand with R rows (M for A, N for B), use the following element storage:
+For an operand with ``R`` rows (``M`` for ``A``, ``N`` for ``B``), store the elements as follows:
 
-* ``mxfp8_e4m3`` and ``mxfp8_e5m2``: [R, K] of ``float8_e4m3fn`` and ``float8_e5m2``, respectively,
+* ``mxfp8_e4m3`` and ``mxfp8_e5m2``: ``[R, K]`` of ``float8_e4m3fn`` and ``float8_e5m2``, respectively,
   or the corresponding raw ``uint8`` codes.
-* ``mxfp6_e2m3`` and ``mxfp6_e3m2``: [R, K] of ``uint8``, one code in the low six bits of each byte.
-* ``mxfp4`` and ``nvfp4``: [R, K/2] of ``uint8``, two E2M1 codes per byte. The even-indexed element
-  occupies the low nibble by default. Set ``fp4_low_nibble_first=False`` for high nibble first on both inputs.
+* ``mxfp6_e2m3`` and ``mxfp6_e3m2``: ``[R, K]`` of ``uint8``, one code in the low six bits of each byte.
+* ``mxfp4`` and ``nvfp4``: ``[R, K/2]`` of ``uint8``, two E2M1 codes per byte. The even-indexed element
+  occupies the low nibble by default. Set ``fp4_low_nibble_first=False`` to put it in the high nibble
+  for both inputs.
 
-Use plain scales, one per consecutive block along K. K must be a multiple of the block size.
-All MX presets use [R, K/32] of ``uint8`` E8M0 codes: code :math:`x` means :math:`2^{x-127}` (even for
-code zero), except that 255 means NaN. ``nvfp4`` uses [R, K/16] of ``float8_e4m3fn`` or raw ``uint8``
-UE4M3 codes; the sign bit is ignored. Pass the product of the two NVFP4 tensor scales as ``alpha``.
-This single real scalar defaults to 1 and is applied in FP32. There is no ``beta`` or input C.
-Supply a separate [M, N] output of type ``float32``, ``bfloat16`` or ``float16`` that does not overlap any input.
+Store one scale per consecutive block along ``K``. Each row must contain a whole number of blocks:
+
+* All MX presets use blocks of 32 elements. Supply ``[R, K/32]`` arrays of ``uint8`` E8M0 codes.
+  Codes :math:`x` from 0 to 254 represent :math:`2^{x-127}`; 255 represents NaN.
+* ``nvfp4`` uses blocks of 16 elements. Supply ``[R, K/16]`` arrays of ``float8_e4m3fn`` or raw ``uint8``
+  UE4M3 codes. DaCe ignores the sign bit. Pass the product of the two tensor scales as ``alpha``.
+
+DaCe applies the real scalar ``alpha`` (default 1) in FP32. There is no ``beta`` or input ``C``.
+Supply a separate ``[M, N]`` output of type ``float32``, ``bfloat16`` or ``float16`` that does not overlap any input.
 
 Set the ``implementation`` of the resulting ``blas.BlockScaledMatMul`` node before expansion:
 
@@ -82,9 +89,9 @@ Set the ``implementation`` of the resulting ``blas.BlockScaledMatMul`` node befo
 * ``widen`` is available only for ``mxfp4`` and the two MXFP6 presets. It converts both operands exactly
   to E4M3 before calling ``pure``, preserving scales and ``alpha``. The conversion adds a pass over each
   operand and temporary storage of one byte per logical element, twice the packed FP4 size.
-* ``dequant`` supports all six presets with plain scales. Two maps decode and scale A and B in FP32.
-  An ordinary FP32 ``Gemm`` then multiplies A by the transpose of B. A final map applies ``alpha`` in
-  FP32 and converts to the output type when needed.
+* ``dequant`` supports all six presets with plain scales on CPU and GPU. Two maps decode and scale
+  the rows of A and B in FP32. An FP32 ``Gemm`` computes ``A @ B.T``. If needed, a final map
+  applies ``alpha`` in FP32 and converts the result to the output type.
 
 For predictable rounding error, use finite inputs and keep nonzero intermediate results (including scaled
 block sums and the final multiplication by ``alpha``) in the normal FP32 range and the result in range for
@@ -93,20 +100,24 @@ the output type. A finite mathematical result alone does not rule out intermedia
 Using ``dequant`` on CPU and GPU
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Set ``node.implementation = 'dequant'`` before applying automatic optimizations. On CPU the inner
-``Gemm`` follows the usual BLAS default (``pure`` needs no external BLAS). With a ``GPU_Device``
-schedule or any matrix in ``GPU_Global`` storage, decoding and the final map run on the GPU and
-``Gemm`` uses cuBLAS or hipBLAS. This does not require hardware support for block scaling. Supply a
-runtime ``alpha`` as a host scalar. Host matrices are staged on the device as needed; use device
-arrays to avoid transfers. The operation must be called from outside GPU kernels.
+Set ``node.implementation = 'dequant'`` before applying automatic optimizations. Automatic BLAS
+selection preserves this choice. You do not need hardware support for block scaling.
 
-The decoded operands require :math:`4(M+N)K` extra bytes, eight times the packed FP4 element storage
-or four times byte-per-element storage, excluding scales. A ``float16`` or ``bfloat16`` result also
-requires an FP32 product buffer of :math:`4MN` bytes. The two decode maps are separate from ``Gemm``
-so that constant weights can be decoded outside a loop.
+* On CPU, the inner ``Gemm`` uses the usual BLAS default. The ``pure`` implementation needs no
+  external BLAS.
+* Set the node's schedule to ``GPU_Device`` or place any matrix in ``GPU_Global`` storage to run
+  the maps on the GPU and use cuBLAS or hipBLAS for ``Gemm``. Call the operation from outside GPU
+  kernels and pass a runtime ``alpha`` as a host scalar. DaCe copies host matrices to or from the
+  device as needed. Use device arrays to avoid these transfers.
 
-With gradual underflow, decoding **every finite element** of a given MX format times an E8M0 scale
-:math:`2^e` is exact in FP32 for the following inclusive exponent ranges:
+The decoded operands need :math:`4(M+N)K` extra bytes, eight times the packed FP4 storage or four
+times the storage for byte-sized elements, excluding scales. For a ``float32`` output, ``Gemm``
+writes directly to the result. A ``float16`` or ``bfloat16`` output needs another :math:`4MN` bytes
+for the FP32 product. The separate decode maps let you move the decoding of constant weights
+outside a loop.
+
+With gradual underflow, multiplying any finite MX element by its E8M0 scale :math:`2^e` is exact
+in FP32 for the following inclusive ranges of :math:`e`:
 
 * ``mxfp4`` and ``mxfp6_e2m3``: -127 to 125.
 * ``mxfp6_e3m2``: -127 to 123.
@@ -122,37 +133,45 @@ can lose small scales or results.
 Block-scaled matrix multiplication on CUDA
 -------------------------------------------
 
-Select ``cuBLASLt`` (also ``cuBLAS``) for a block-scaling capable NVIDIA GPU and toolkit. MXFP8 and
-NVFP4 go directly to cuBLASLt. Both MXFP6 presets and MXFP4 use the exact E4M3 widening described
-above, followed by cuBLASLt. To require native MXFP4, set ``native_mxfp4=True``; this requires compute
-capability 10.7 and library support. E5M2 times E5M2 is not a documented cuBLASLt combination. If the
-library cannot run a product, DaCe reports an error instead of changing its precision or implementation.
+Select ``cuBLASLt`` (or its alias ``cuBLAS``) on an NVIDIA GPU with compute capability 10.0 or later
+and CUDA and cuBLAS 12.8 or later. DaCe passes MXFP8 and NVFP4 directly to cuBLASLt. For both MXFP6
+presets and MXFP4, DaCe first widens the operands to E4M3 as described above. To use native MXFP4
+instead, set ``native_mxfp4=True``. This requires compute capability 10.7 and cuBLAS 13.11 or later.
 
-Keep ``alpha`` on the host. DaCe stages host matrices on the GPU and copies a host result back; use
-``GPU_Global`` arrays to avoid these transfers. The device pointers passed to cuBLASLt and the row
-pitches of A, B and C must be 16-byte aligned. With ``scale_layout='plain'``, DaCe packs the scales on
-the GPU. To reuse prepacked scales, set ``scale_layout='native'`` and supply each buffer as a dense
-matrix with R rounded up to 128 and the number of blocks per row rounded up to four. Store 128-by-4
-tiles consecutively in row-major
-tile order, with zeros for padding. Within each tile the byte offset for local row ``r`` and block ``j``
+cuBLASLt does not document support for multiplying two E5M2 matrices. If the library cannot run a
+product, DaCe reports an error instead of changing the precision or implementation.
+
+Keep ``alpha`` on the host. DaCe copies host inputs to the GPU and a host result back. Use
+:class:`~dace.dtypes.StorageType.GPU_Global` arrays to avoid these transfers. The device pointers
+passed to cuBLASLt and the row pitches of A, B and C must be 16-byte aligned.
+
+With ``scale_layout='plain'``, DaCe packs the scales on the GPU. To reuse prepacked scales, set
+``scale_layout='native'``. Round R up to a multiple of 128 and the number of blocks per row up to
+a multiple of four. For example, 129 rows of five scales each require a dense [256, 8] buffer.
+Store the 128-by-4 tiles consecutively in row-major tile order and fill unused positions with zeros.
+Within each tile the byte offset for local row ``r`` and block ``j``
 is ``(r % 32) * 16 + (r // 32) * 4 + j``. This layout is not valid for ``pure`` or hipBLASLt.
 
 Block-scaled matrix multiplication on ROCm
 -------------------------------------------
 
-Select ``hipBLASLt`` (also ``hipBLAS`` or ``rocBLAS``) on a **gfx950** GPU such as MI350X or MI355X.
-MXFP8 uses OCP E4M3 or E5M2, not FNUZ. MXFP4 is always native; high-nibble-first inputs are repacked
-on the GPU. Both MXFP6 presets widen exactly to E4M3 on the GPU before calling hipBLASLt. NVFP4 is
-unsupported: its 16-element UE4M3 scales cannot be used as MX scales. There is no automatic fallback.
+Select ``hipBLASLt`` (also ``hipBLAS`` or ``rocBLAS``) for an AMD ``gfx950`` GPU such as the MI350X
+or MI355X. MXFP8 uses the OCP E4M3 and E5M2 formats, not FNUZ. MXFP4 always runs natively. DaCe
+repacks high-nibble-first MXFP4 inputs on the GPU and widens both MXFP6 presets exactly to E4M3
+on the GPU. hipBLASLt does not support NVFP4's UE4M3 scales for blocks of 16 elements.
 
-M and N must be positive multiples of 16 and K a positive multiple of 128. Each individual input and
-output buffer must be smaller than 4 GiB. Keep ``alpha`` on the host. As on CUDA, host matrices are
-staged on the GPU. For both ``scale_layout='plain'`` and ``scale_layout='native'``, pass **contiguous
-[R, K/32] E8M0 codes in row order**. Do not pass CUDA tiles, even if the padded dimensions happen to
-match, or AMD pre-swizzled scales. Only single products without epilogues are supported.
+Use the same plain scales for ``scale_layout='plain'`` and ``scale_layout='native'``: a contiguous
+[R, K/32] matrix of E8M0 codes in row-major order. Do not use pre-swizzled AMD scales or the CUDA
+tiles described above, even if the padded dimensions match. As on CUDA, keep ``alpha`` on the host.
+DaCe stages host matrices on the GPU and copies a host result back.
 
-The required API includes ``HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0`` and ``HIP_R_4F_E2M1_EXT``
-(as in ROCm 7.2.4, hipBLASLt 1.2.2). Header support does not guarantee a kernel. Availability of
-plain-scale algorithms depends on the hipBLASLt build, rocRoller configuration
-(``HIPBLASLT_USE_ROCROLLER``), shape and types. A missing algorithm is an error. Device results,
-including the treatment of E8M0 code zero, NaNs and infinities, have not been verified on gfx950.
+M and N must be positive multiples of 16 and K a positive multiple of 128. Each input and output
+buffer must be smaller than 4 GiB, and the device pointers passed to hipBLASLt must be 16-byte
+aligned. Only single products without epilogues are supported.
+
+The hipBLASLt headers must provide ``HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0`` and
+``HIP_R_4F_E2M1_EXT`` (as in ROCm 7.2.4 with hipBLASLt 1.2.2). Whether a kernel accepts plain scales
+depends on the hipBLASLt build, the rocRoller setting (``HIPBLASLT_USE_ROCROLLER``), the matrix
+dimensions and the data types. If no algorithm is available, DaCe reports an error instead of
+selecting another implementation. Device results, including the treatment of E8M0 code zero, NaNs
+and infinities, have not been verified on ``gfx950``.

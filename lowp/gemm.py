@@ -12,29 +12,45 @@ import argparse
 import ctypes
 import functools
 import statistics
-import subprocess
-import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import common
 import ml_dtypes
 import numpy as np
 
 import dace
-from dace.codegen.common import get_gpu_backend
-from dace.libraries.blas import Gemm
+from dace.codegen import common as codegen_common
+from dace.libraries import blas
 
 if TYPE_CHECKING:
     import cupy as cp
 
+    from dace.codegen.compiled_sdfg import CompiledSDFG
+
     Array = np.ndarray | cp.ndarray
 
 
-_IMPLEMENTATIONS = {"cpu": "pure", "cuda": "cuBLAS", "hip": "hipBLAS"}
-_SIZES = (4096, 8192, 16384)
+def _operands(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Use the same deterministic FP32 originals for both GEMM suites."""
+    rng = np.random.default_rng(n)
+    return rng.standard_normal((n, n), dtype=np.float32), rng.standard_normal((n, n), dtype=np.float32)
+
+
+def _compile(sdfg: dace.SDFG, stream: cp.cuda.Stream | None, **arrays: Any) -> CompiledSDFG:
+    """Bind all generated work to the stream used by the direct BLAS comparison."""
+    # common.measure synchronizes each sample. Don't add a DaCe-only wait before the stop event.
+    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
+        compiled = sdfg.compile()
+    if stream is not None:
+        handle = compiled.initialize(**arrays)
+        set_stream = compiled.get_exported_function("__dace_gpu_set_all_streams")
+        if set_stream is None:
+            raise RuntimeError(f"Cannot bind {sdfg.name} to the BLAS timing stream")
+        set_stream(handle, ctypes.c_void_p(stream.ptr))
+    return compiled
 
 
 def _dace_call(
@@ -48,15 +64,15 @@ def _dace_call(
     dtype = dace.float32 if a.dtype == np.float32 else dace.bfloat16
     sdfg = dace.SDFG(f"lowp_gemm_{device}_{dtype.to_string()}_{a.shape[0]}_{'nt' if trans_b else 'nn'}")
     state = sdfg.add_state()
-    node = Gemm("gemm", transB=trans_b)
-    node.implementation = _IMPLEMENTATIONS[device]
+    node = blas.Gemm("gemm", transB=trans_b)
+    node.implementation = common.BLAS_IMPLEMENTATIONS[device]
     # Force GemmEx for FP32 as well as BF16, using the same algorithm as direct_blas.cpp.
     node.accumulator_type = dace.float32
     for name in ("a", "b"):
-        _, desc = sdfg.add_array(name, a.shape, dtype, storage)
-        state.add_edge(state.add_read(name), None, node, f"_{name}", dace.Memlet.from_array(name, desc))
-    _, desc = sdfg.add_array("c", c.shape, dace.float32, storage)
-    state.add_edge(node, "_c", state.add_write("c"), None, dace.Memlet.from_array("c", desc))
+        sdfg.add_array(name, a.shape, dtype, storage)
+        state.add_edge(state.add_read(name), None, node, f"_{name}", sdfg.make_array_memlet(name))
+    sdfg.add_array("c", c.shape, dace.float32, storage)
+    state.add_edge(node, "_c", state.add_write("c"), None, sdfg.make_array_memlet("c"))
     sdfg.expand_library_nodes()
     if device != "cpu":
         expected = f"{node.implementation.lower()}GemmEx("
@@ -66,15 +82,7 @@ def _dace_call(
         ):
             raise RuntimeError(f"Expected {expected} in {sdfg.name}; check the configured BLAS override")
 
-    # common.measure synchronizes each sample. Don't add a second, DaCe-only host wait before the stop event.
-    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-        compiled = sdfg.compile()
-    if stream is not None:
-        handle = compiled.initialize(a=a, b=b, c=c)
-        set_stream = compiled.get_exported_function("__dace_gpu_set_all_streams")
-        if set_stream is None:
-            raise RuntimeError(f"Cannot bind {sdfg.name} to the BLAS timing stream")
-        set_stream(handle, ctypes.c_void_p(stream.ptr))
+    compiled = _compile(sdfg, stream, a=a, b=b, c=c)
     # The array descriptors carry BF16; CuPy's uint16 buffers supply the raw device pointers on both backends.
     # The public entry point checks contiguous square storage, including views into larger host arrays.
     with dace.config.set_temporary("compiler", "allow_view_arguments", value=True):
@@ -85,17 +93,7 @@ def _dace_call(
 @functools.cache
 def _direct_library(device: str) -> ctypes.CDLL:
     """Build the standalone host wrapper once with the selected toolkit's headers and ABI."""
-    if device == "hip":
-        command = ["hipcc", "-fPIC", "-DLOWP_HIP"]
-        library = "-lhipblas"
-    else:
-        command = ["nvcc", "-Xcompiler", "-fPIC"]
-        library = "-lcublas"
-    source = Path(__file__).with_name("direct_blas.cpp")
-    with tempfile.TemporaryDirectory() as tmp:
-        target = Path(tmp) / "direct_blas.so"
-        subprocess.run([*command, "-std=c++17", "-O3", "-shared", source, library, "-o", target], check=True)
-        lib = ctypes.CDLL(str(target))
+    lib = common._compile_direct(device, lt=False)
     ptr = ctypes.c_void_p
     lib.direct_create.argtypes = [ctypes.POINTER(ptr)]
     lib.direct_setup.argtypes = [ptr, ptr]
@@ -108,6 +106,7 @@ def _direct_samples(
     a: cp.ndarray, b: cp.ndarray, c: cp.ndarray, device: str, trans_b: bool, stream: cp.cuda.Stream, repetitions: int
 ) -> list[float]:
     """Measure direct device-pointer-mode GemmEx, excluding handle creation and destruction."""
+    # Keep CuPy optional for CPU smoke runs.
     import cupy as cp
 
     lib = _direct_library(device)
@@ -122,7 +121,6 @@ def _direct_samples(
             raise RuntimeError(f"{device} {operation} failed for {a.dtype} N={n}: BLAS status {status}")
 
     def call() -> None:
-        """Launch one direct GEMM on the shared stream."""
         check("GemmEx", lib.direct_gemm(*args))
 
     check("create", lib.direct_create(ctypes.byref(handle)))
@@ -194,16 +192,15 @@ def benchmark_baselines(
     xp = np
     stream = None
     if device != "cpu":
-        import cupy as cp
-
+        xp = common._cupy(device)
         dace.Config.set("compiler", "cuda", "backend", value=device)
-        if get_gpu_backend() != device or cp.cuda.runtime.is_hip != (device == "hip"):
+        if codegen_common.get_gpu_backend() != device:
             raise RuntimeError(f"DaCe and CuPy must both target {device}")
-        xp = cp
-        stream = cp.cuda.get_current_stream()
+        stream = xp.cuda.get_current_stream()
 
     n = a.shape[0]
     c = xp.empty(a.shape, dtype=np.float32)
+    phases = ("kernel", "direct") if stream is not None else ("kernel",)
     for variant in ("fp32", "bf16"):
         case = dict(kernel="gemm", variant=variant, size=n, device=device, trans_b=trans_b)
         if variant == "fp32":
@@ -228,25 +225,26 @@ def benchmark_baselines(
             decoded, bound = _reference(ah, bh, trans_b, xp)
 
         call = _dace_call(x, y, c, device, trans_b, stream)
-        for phase in ("kernel", "direct") if stream is not None else ("kernel",):
+        for phase in phases:
             c.fill(np.nan)
             if phase == "kernel":
                 samples = common.measure(call, device, repetitions, stream=stream)
             else:
                 samples = _direct_samples(x, y, c, device, trans_b, stream, repetitions)
             decoded_error = _errors(c, decoded, xp, bound)
-            error = decoded_error if decoded is original else _errors(c, original, xp)
+            relative, maximum = decoded_error if decoded is original else _errors(c, original, xp)
+            decoded_relative, decoded_maximum = decoded_error
             common.record(
                 output,
                 suite,
                 samples,
                 **case,
                 phase=phase,
-                route=_IMPLEMENTATIONS[device],
-                relative_l2=error[0],
-                max_error=error[1],
-                decoded_relative_l2=decoded_error[0],
-                decoded_max_error=decoded_error[1],
+                route=common.BLAS_IMPLEMENTATIONS[device],
+                relative_l2=relative,
+                max_error=maximum,
+                decoded_relative_l2=decoded_relative,
+                decoded_max_error=decoded_maximum,
                 tflops=2 * n**3 / (statistics.median(samples) * 1e9),
                 element_bytes=x.nbytes + y.nbytes,
                 output_bytes=c.nbytes,
@@ -257,27 +255,10 @@ def benchmark_baselines(
 
 def main() -> None:
     """Run the prescribed GPU sizes or a small, explicitly requested smoke workload."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", choices=_IMPLEMENTATIONS, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--sizes", nargs="+", type=int)
-    parser.add_argument("--repetitions", type=int)
-    parser.add_argument("--smoke", action="store_true")
-    args = parser.parse_args()
-    if args.device == "cpu" and not args.smoke:
-        parser.error("CPU Gemm is a smoke check only; pass --smoke")
-    smoke_size = 32 if args.device == "cpu" else 256
-    sizes = args.sizes or ((smoke_size,) if args.smoke else _SIZES)
-    repetitions = args.repetitions if args.repetitions is not None else (3 if args.smoke else 30)
-    if any(n < 2 for n in sizes) or repetitions < 1:
-        parser.error("sizes must be at least 2 and repetitions must be positive")
-    if not args.smoke and (repetitions < 30 or not set(sizes).issubset(_SIZES)):
-        parser.error(f"use sizes from {_SIZES} and at least 30 repetitions, or pass --smoke")
-    for n in sizes:
-        rng = np.random.default_rng(n)
-        a = rng.standard_normal((n, n), dtype=np.float32)
-        b = rng.standard_normal((n, n), dtype=np.float32)
-        benchmark_baselines(a, b, args.device, args.output, repetitions)
+    args = common._gemm_args(argparse.ArgumentParser(description=__doc__))
+    for n in args.sizes:
+        a, b = _operands(n)
+        benchmark_baselines(a, b, args.device, args.output, args.repetitions)
 
 
 if __name__ == "__main__":

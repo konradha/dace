@@ -25,7 +25,9 @@ from dace.frontend.python.replacements.utils import (
 )
 
 numpy_version = np.lib.NumpyVersion(np.__version__)
-_FLOAT_TYPES = dtypes.FLOAT_TYPES | {dtype.type for dtype in dtypes.FLOAT_TYPES}
+
+# Accept both DaCe typeclasses and their NumPy scalars, including those registered by ml_dtypes.
+_FLOAT_TYPES = dtypes.FLOAT_TYPES | {tc.type for tc in dtypes.FLOAT_TYPES}
 
 # Modulo functions a program calls like builtins (semantics in ``symbolic.MODULO_FUNCTIONS``)
 MODULO_CALLS = ("PyMod", "FtnMod", "FtnModulo")
@@ -272,11 +274,8 @@ def _result_type(
             #     raise TypeError("can't take floor of complex number")
             # Floor division with at least one float argument
             elif operator == "FloorDiv" and max(type1, type2) == 2:
-                if type1 == type2:
-                    # Width alone cannot distinguish half from bfloat16, or the two FP8 formats.
-                    restype = np_result_type([dtype1.type, dtype2.type])
-                else:
-                    restype = dtypes.float64
+                # Width alone cannot distinguish half from bfloat16, or the two FP8 formats.
+                restype = np_result_type([dtype1.type, dtype2.type]) if type1 == type2 else dtypes.float64
             # Floor division between integers
             elif operator == "FloorDiv" and max(type1, type2) < 2:
                 if type1 == type2 and type1 == 0:  # Unsigned integers

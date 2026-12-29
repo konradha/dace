@@ -21,6 +21,7 @@ namespace dace {
 
     namespace blas {
 
+        /// Block-scaled products share a handle and workspace per device and stream.
         class HipblasLt {
             struct Call {
                 const char *preset;
@@ -33,7 +34,7 @@ namespace dace {
                 }
 
                 void check(hipblasStatus_t status, const char *operation) const {
-                    // hipBLASLt has no status-name API; do not introduce a dependency on hipBLAS.
+                    // hipblasStatusToString would require linking hipBLAS as well.
                     switch (status) {
                         case HIPBLAS_STATUS_SUCCESS:
                             return;
@@ -56,10 +57,29 @@ namespace dace {
                     if (status != hipSuccess)
                         fail(operation, hipGetErrorName(status));
                 }
+
+                void validate(hipDataType input_type, hipDataType output_type,
+                              hipblasLtMatmulMatrixScale_t scale_mode) const {
+                    const bool fp4 = input_type == static_cast<hipDataType>(HIP_R_4F_E2M1_EXT);
+                    const bool fp8 = input_type == HIP_R_8F_E4M3 || input_type == HIP_R_8F_E5M2;
+                    if (scale_mode != HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0 || !(fp4 || fp8))
+                        fail("input type and scale mode", "NOT_SUPPORTED");
+                    if (output_type != HIP_R_32F && output_type != HIP_R_16F && output_type != HIP_R_16BF)
+                        fail("output type", "NOT_SUPPORTED");
+                    if (M <= 0 || N <= 0 || K <= 0 || M % 16 || N % 16 || K % 128)
+                        fail("shape",
+                             "INVALID_VALUE (expected positive dimensions, M and N divisible by 16 and K by 128)");
+
+                    // Divide before multiplying to avoid overflow. K/32 scale bytes fit within either row size.
+                    constexpr std::int64_t max_bytes = UINT32_MAX;
+                    const auto max_rows = max_bytes / (fp4 ? K / 2 : K);
+                    const auto max_outputs = max_bytes / (output_type == HIP_R_32F ? 4 : 2);
+                    if (M > max_rows || N > max_rows || M > max_outputs / N)
+                        fail("buffer size", "INVALID_VALUE (each input and output must be smaller than 4 GiB)");
+                }
             };
 
-            // hipBLASLt allocates descriptors. Check destruction on success, but preserve the original
-            // error if setup or submission fails part way through.
+            // Explicit reset reports destruction errors. During unwinding, preserve the original error.
             template <typename T, hipblasStatus_t (*Destroy)(T)>
             struct Object {
                 T ptr = nullptr;
@@ -93,7 +113,7 @@ namespace dace {
                 }
 
                 ~Resources() {
-                    // Finalization can run with a different device current. Never throw from teardown.
+                    // Free on the owning device even if the caller switched devices.
                     int previous;
                     bool restore = hipGetDevice(&previous) == hipSuccess && previous != device;
                     if (restore)
@@ -137,23 +157,7 @@ namespace dace {
                         hipDataType output_type, hipblasLtMatmulMatrixScale_t scale_mode, float alpha,
                         std::size_t workspace_bytes, hipStream_t stream) {
                 const Call call{preset, M, N, K};
-                const bool fp4 = input_type == static_cast<hipDataType>(HIP_R_4F_E2M1_EXT);
-                if (scale_mode != HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0 ||
-                    !(fp4 || input_type == HIP_R_8F_E4M3 || input_type == HIP_R_8F_E5M2))
-                    call.fail("input type and scale mode", "NOT_SUPPORTED");
-                if (output_type != HIP_R_32F && output_type != HIP_R_16F && output_type != HIP_R_16BF)
-                    call.fail("output type", "NOT_SUPPORTED");
-                if (M <= 0 || N <= 0 || K <= 0 || M % 16 || N % 16 || K % 128)
-                    call.fail("shape",
-                              "INVALID_VALUE (expected positive dimensions, M and N divisible by 16 and K by 128)");
-
-                // Bound each packed buffer before multiplying dimensions. Each plain scale buffer
-                // has K/32 bytes per row and is strictly smaller than its operand.
-                constexpr std::int64_t max_bytes = (std::int64_t{1} << 32) - 1;
-                const auto max_rows = max_bytes / (fp4 ? K / 2 : K);
-                const auto max_outputs = max_bytes / (output_type == HIP_R_32F ? 4 : 2);
-                if (M > max_rows || N > max_rows || M > max_outputs / N)
-                    call.fail("buffer size", "INVALID_VALUE (each input and output must be smaller than 4 GiB)");
+                call.validate(input_type, output_type, scale_mode);
                 for (const void *ptr : {a, sa, b, sb, static_cast<const void *>(c)})
                     if (!ptr || reinterpret_cast<std::uintptr_t>(ptr) % 16)
                         call.fail("pointer alignment", "INVALID_VALUE (A, B, C and scales require 16-byte alignment)");

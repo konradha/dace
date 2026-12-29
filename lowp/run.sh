@@ -99,6 +99,7 @@ from xml.etree import ElementTree
 report = ElementTree.parse(sys.argv[1])
 if report.find('.//skipped') is not None:
     sys.exit('Required GPU conformance case skipped; see conformance.xml')
+# The GPU marker can deselect an entire module without reporting a skip.
 modules = {part for case in report.iter('testcase') for part in case.get('classname', '').split('.')}
 for path in sys.argv[2:]:
     if Path(path).stem not in modules:

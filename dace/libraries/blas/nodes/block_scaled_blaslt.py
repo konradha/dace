@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 def device_operands(sdfg: SDFG, first: SDFGState, last: SDFGState) -> dict[str, str]:
-    """Stage just the host matrices around a device computation, leaving alpha on the host.
+    """Copy host matrices to and from the GPU. The host tasklet reads ``_alpha`` by value.
 
     :param sdfg: Connector graph before adding any internal arrays.
     :param first: First state that consumes device inputs.
@@ -51,7 +51,7 @@ def blaslt_sdfg(node: BlockScaledMatMul, state: SDFGState, sdfg: SDFG, environme
     :param node: A product whose element format the backend supports directly.
     :param state: State containing the node.
     :param sdfg: Parent graph.
-    :param environment: BLASLt environment selected by the expansion, independent of the build machine.
+    :param environment: BLASLt environment selected by the expansion.
     :return: A graph with explicit device copies, packing maps and a host BLASLt tasklet.
     """
     fmt = FORMATS[node.preset]
@@ -66,11 +66,13 @@ def blaslt_sdfg(node: BlockScaledMatMul, state: SDFGState, sdfg: SDFG, environme
         for operand in ("_a", "_b"):
             if tile_plain:
                 scale = operand + "_scale"
-                tile_scales(nested, pack, names[scale], scale + "_tiled")
-                names[scale] = scale + "_tiled"
+                tiled = scale + "_tiled"
+                tile_scales(nested, pack, names[scale], tiled)
+                names[scale] = tiled
             if repack:
-                swap_nibbles(nested, pack, names[operand], operand + "_packed")
-                names[operand] = operand + "_packed"
+                packed = operand + "_packed"
+                swap_nibbles(nested, pack, names[operand], packed)
+                names[operand] = packed
     else:
         call = nested.add_state("product")
         names = device_operands(nested, call, call)
@@ -88,28 +90,28 @@ def blaslt_sdfg(node: BlockScaledMatMul, state: SDFGState, sdfg: SDFG, environme
     if hip and fmt.bits == 4:
         # hipBLASLt declares the FP4 extension as an integer, not a hipDataType.
         input_type = f"static_cast<hipDataType>({input_type})"
-    # Translate only generated names. User symbols in dimensions and alpha may themselves contain "cublas".
-    product = f"""__state->__dace_cublaslt.matmul("{node.preset}", {{m}}, {{n}}, {{k}},
+
+    # Substitute user symbols after HIP translation: their names may contain "cublas".
+    product = f"""
+const float __alpha_value = static_cast<float>({{alpha}});
+__state->__dace_cublaslt.matmul("{node.preset}", {{m}}, {{n}}, {{k}},
     __a, __a_scale, __b, __b_scale, __c, {input_type}, {output_type},
     CUBLASLT_MATMUL_MATRIX_SCALE_{scale_mode}, __alpha_value, {node.workspace_bytes}, __dace_current_stream);"""
     if hip:
         product = hip_dialect.to_hip(product, hip_dialect.BLASLT)
     alpha = "__alpha" if "_alpha" in node.in_connectors else sym2cpp(node.alpha)
-    code = (
-        environment.handle_setup_code(node)
-        + f"\nconst float __alpha_value = static_cast<float>({alpha});\n"
-        + product.format(m=sym2cpp(m), n=sym2cpp(n), k=sym2cpp(k))
-    )
+    code = environment.handle_setup_code(node) + product.format(alpha=alpha, m=sym2cpp(m), n=sym2cpp(n), k=sym2cpp(k))
 
-    # Even a one-element matrix is a device pointer; only a wired alpha is passed by value.
-    inputs = {
-        "_" + c: nested.arrays[c].dtype if c == "_alpha" else dtypes.pointer(nested.arrays[names[c]].dtype)
-        for c in node.in_connectors
-    }
+    # Even a one-element matrix must reach BLASLt as a device pointer.
+    inputs = {}
+    for connector in node.in_connectors:
+        dtype = nested.arrays[names[connector]].dtype
+        inputs["_" + connector] = dtype if connector == "_alpha" else dtypes.pointer(dtype)
     outputs = {"__c": dtypes.pointer(output.dtype)}
     tasklet = call.add_tasklet(node.label, inputs, outputs, code, language=dtypes.Language.CPP)
     for connector in node.in_connectors:
         name = names[connector]
         call.add_edge(call.add_read(name), None, tasklet, "_" + connector, Memlet(name))
-    call.add_edge(tasklet, "__c", call.add_write(names["_c"]), None, Memlet(names["_c"]))
+    result = names["_c"]
+    call.add_edge(tasklet, "__c", call.add_write(result), None, Memlet(result))
     return nested

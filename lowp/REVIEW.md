@@ -1,23 +1,16 @@
 <!-- Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved. -->
 # Low-precision review guide
 
-Review **13 proposed changes**, not the combined diff. The fourteenth branch, `lowp-hardware`, integrates them for [reproduction](README.md) and carries the measurements. The fork's `master` is upstream `spcl/dace` `main` at `164994523b`.
+Review **13 proposed changes**, not the combined diff. The fourteenth branch, `lowp-hardware`, integrates them for [reproduction](README.md) and carries the measurements. Compare against [upstream `main`](https://github.com/spcl/dace/tree/main), not the fork's older `master`.
 
 ## Review order and bases
 
-1. [Part B: nine drafts and comparisons](PART_B.md). Each branches independently from `master`. Start with A → B → C → D (arithmetic, reductions, pure BLAS, `where`), then H → I → J (promotion, ONNX, docs). Publish J after A–C so the examples hold. E (BF16 GPU GEMM) and F (read-only storage) can proceed alongside Part A.
+1. [Part B: nine drafts and comparisons](PART_B.md). Each compares directly against upstream. Start with A → B → C → D (arithmetic, reductions, pure BLAS, `where`), then H → I → J (promotion, ONNX, docs). Publish J after A–C so the examples hold. E (BF16 GPU GEMM) and F (read-only storage) can proceed alongside Part A.
 2. [Part A: four drafts and comparisons](PART_A.md). Review the node first. Follow the Lt stack for the vendor backends; review `dequant` directly against the node, **not** against either Lt branch.
-
-| Package | Branch and tip | Compare against |
-| --- | --- | --- |
-| 1 · reference and widening | `block-scaled-matmul` · `bf456a9530` | `master` · `164994523b` |
-| 2 · CUDA | `block-scaled-matmul-cublaslt` · `dd5f911e33` | 1 · `bf456a9530` |
-| 3 · ROCm | `block-scaled-matmul-hipblaslt` · `a3d9893ddc` | 2 · `dd5f911e33` |
-| 4 · FP32 decode + GEMM | `block-scaled-matmul-dequant` · `8e061e5478` | 1 · `bf456a9530` |
 
 ## B200 evidence by source revision
 
-Only NVIDIA B200 (`sm_100`) ran GPU workloads: CUDA SDK 13.1.115, cuBLAS/cuBLASLt 13.2.1.1, driver 620.70.10. Before timing, 10 Part B GPU cases passed, as did 20 block/error cases (one graph test covering six `dequant` presets, 15 Lt tests and four error-reporting tests). Full timings below predate the shared HIP dispatch.
+The measurements below predate the upstream merge. Only NVIDIA B200 (`sm_100`) ran GPU workloads: CUDA SDK 13.1.115, cuBLAS/cuBLASLt 13.2.1.1, driver 620.70.10. Before timing, 10 Part B GPU cases passed, as did 20 block/error cases (one graph test covering six `dequant` presets, 15 Lt tests and four error-reporting tests). Full timings predate the shared HIP dispatch.
 
 After integrating HIP (`738e94b871`), `bash lowp/run.sh b200 /tmp/results all --smoke` passed [26 GPU tests with no skips](results/b200-conformance/conformance.xml) on the [B200 configuration](results/b200-conformance/metadata.json) and completed all three smoke workloads. This reruns the ten Part B and sixteen product tests, not the four separate runtime-error tests. The E5M2 test accepts a precise unsupported-heuristic error, not a substituted result.
 
