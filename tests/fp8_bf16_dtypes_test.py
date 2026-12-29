@@ -262,13 +262,4 @@ def test_gpu_cpu_compute_equivalence_bf16():
 
 
 if __name__ == "__main__":
-    for args in LOWP:
-        test_typeclass_registered(*args)
-        test_descriptor_serialization_roundtrip(*args)
-        test_numpy_roundtrip_and_compute(*args)
-        tc, scalar, *_ = args
-        test_lowp_arithmetic(tc, scalar, "cpu")
-        test_lowp_divmod(tc, scalar, "cpu")
-    test_sdfg_serialization_roundtrip()
-    test_openmp_reduction_bf16()
-    print("fp8/bf16 dtype tests passed")
+    raise SystemExit(pytest.main([__file__]))
