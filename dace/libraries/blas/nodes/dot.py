@@ -65,7 +65,6 @@ class ExpandDotPure(ExpandTransformation):
             mul_program,
             {"__out": dace.Memlet("_result[0]", wcr="lambda x, y: x + y")},
             external_edges=True,
-            output_nodes=None,
         )
 
         return sdfg

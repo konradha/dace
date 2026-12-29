@@ -9,13 +9,11 @@ from dace import dtypes, properties
 from dace import memlet as mm
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
-from dace.libraries.blas import environments
+from dace.libraries.blas import blas_helpers, environments
 from dace.libraries.blas.blas_helpers import (
     check_access,
     check_one_device,
     dtype_to_cudadatatype,
-    fp32_product,
-    needs_fp32_product,
     to_blastype,
     to_cublas_computetype,
 )
@@ -30,11 +28,10 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
 
     @staticmethod
     def make_sdfg(node, parent_state, parent_sdfg):
-        # Get metadata from parent SDFG
         (
-            (edge_a, outer_array_a, shape_a, strides_a, _, _),
-            (edge_b, outer_array_b, shape_b, strides_b, _, _),
-            (_, cdesc, window_c, strides_c, _, _),
+            (_, desc_a, shape_a, strides_a, _, _),
+            (_, desc_b, shape_b, strides_b, _, _),
+            (_, desc_c, window_c, strides_c, _, _),
         ) = _get_matmul_operands(node, parent_state, parent_sdfg)
         bopt = _get_batchmm_opts(shape_a, strides_a, shape_b, strides_b, window_c, strides_c)
         m, k = reversed(shape_a[-2:]) if node.transA else shape_a[-2:]
@@ -45,32 +42,30 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
         elif not res:
             raise SyntaxError("Matrix sizes must match")
 
-        shape_c = (*bopt.get("batch_dims", ()), m, n)
-        dtype_a = outer_array_a.dtype
-        dtype_b = outer_array_b.dtype
-        dtype_c = cdesc.dtype
-
-        check_one_device(outer_array_a, outer_array_b)
-
-        # Create replacement SDFG
+        check_one_device(desc_a, desc_b)
+        batch_shape = bopt.get("batch_dims", ())
+        shape_c = (*batch_shape, m, n)
         sdfg = dace.SDFG(node.label + "_sdfg")
+        sdfg.add_array("_a", shape_a, desc_a.dtype, strides=strides_a, storage=desc_a.storage)
+        sdfg.add_array("_b", shape_b, desc_b.dtype, strides=strides_b, storage=desc_b.storage)
+        sdfg.add_array("_c", shape_c, desc_c.dtype, strides=strides_c, storage=desc_c.storage)
 
-        sdfg.add_array("_a", shape_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
-        sdfg.add_array("_b", shape_b, dtype_b, strides=strides_b, storage=outer_array_b.storage)
-        sdfg.add_array("_c", shape_c, dtype_c, strides=strides_c, storage=cdesc.storage)
+        batch = [f"__i{i}" for i in range(len(batch_shape))]
+        ranges = {i: f"0:{symstr(d)}" for i, d in zip(batch, batch_shape)}
+        ranges.update(__im=f"0:{symstr(m)}", __in=f"0:{symstr(n)}", __ik=f"0:{symstr(k)}")
 
-        batch = [f"__i{i}" for i in range(len(shape_c) - 2)]
-        map_params = {i: f"0:{symstr(d)}" for i, d in zip(batch, shape_c)}
-        map_params.update(__im=f"0:{symstr(m)}", __in=f"0:{symstr(n)}", __ik=f"0:{symstr(k)}")
+        def matrix_indices(shape: list, row: str, col: str, transpose: bool) -> str:
+            # Batch axes align from the right. A singleton axis always reads element zero.
+            offset = len(shape_c) - len(shape)
+            indices = ["0" if d == 1 else batch[i] for i, d in enumerate(shape[:-2], offset)]
+            indices.extend((col, row) if transpose else (row, col))
+            return ", ".join(indices)
 
-        # Batch axes align from the right, with a singleton axis broadcast at index zero.
-        a_batch = ["0" if d == 1 else batch[i] for i, d in enumerate(shape_a[:-2], len(shape_c) - len(shape_a))]
-        b_batch = ["0" if d == 1 else batch[i] for i, d in enumerate(shape_b[:-2], len(shape_c) - len(shape_b))]
-        a = dace.Memlet.simple("_a", ", ".join([*a_batch, "__ik, __im" if node.transA else "__im, __ik"]))
-        b = dace.Memlet.simple("_b", ", ".join([*b_batch, "__in, __ik" if node.transB else "__ik, __in"]))
+        a = dace.Memlet.simple("_a", matrix_indices(shape_a, "__im", "__ik", node.transA))
+        b = dace.Memlet.simple("_b", matrix_indices(shape_b, "__ik", "__in", node.transB))
         c_indices = ", ".join([*batch, "__im", "__in"])
-        if needs_fp32_product(dtype_a, dtype_b, dtype_c):
-            return fp32_product(node, sdfg, map_params, a, b, "_c", c_indices)
+        if blas_helpers.needs_fp32_product(desc_a.dtype, desc_b.dtype, desc_c.dtype):
+            return blas_helpers.fp32_product(node, sdfg, ranges, a, b, "_c", c_indices)
 
         # Add an initialization state
         init_state = sdfg.add_state()
@@ -87,7 +82,7 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
 
         state.add_mapped_tasklet(
             "_BatchedMatMult_",
-            map_params,
+            ranges,
             {"__a": a, "__b": b},
             "__c = __a * __b",
             {"__c": dace.Memlet.simple("_c", c_indices, wcr_str="lambda x, y: x + y")},
@@ -495,14 +490,12 @@ class BatchedMatMul(dace.sdfg.nodes.LibraryNode):
             )
 
         # Validate K-dimension compatibility
-        if self.transA:
-            size0[-2:] = reversed(size0[-2:])
-        if self.transB:
-            size1[-2:] = reversed(size1[-2:])
-        res = equal(size0[-1], size1[-2])
+        k_a = size0[-2] if self.transA else size0[-1]
+        k_b = size1[-1] if self.transB else size1[-2]
+        res = equal(k_a, k_b)
         if res is None:
             warnings.warn(
-                f"First tensor's last mode {size0[-1]} and second tensor's second-last mode {size1[-2]} may not match",
+                f"First tensor's last mode {k_a} and second tensor's second-last mode {k_b} may not match",
                 UserWarning,
             )
         elif not res:

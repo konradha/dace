@@ -11,14 +11,12 @@ from dace import data as dt
 from dace import memlet as mm
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries import hip_dialect
-from dace.libraries.blas import environments
+from dace.libraries.blas import blas_helpers, environments
 from dace.libraries.blas.blas_helpers import (
     blas_prefix,
     check_access,
     dtype_to_cudadatatype,
-    fp32_product,
     matrix_view,
-    needs_fp32_product,
     packed_unit_extent,
     reject_overlapping_output,
     stepped_strides,
@@ -84,55 +82,39 @@ class ExpandGemmPure(ExpandTransformation):
         sdfg = dace.SDFG(node.label + "_sdfg")
 
         adata, bdata, cdata = _get_matmul_operands(node, parent_state, parent_sdfg)
-        edge_a, outer_array_a, shape_a, strides_a = _matrix_operand(adata)
-        edge_b, outer_array_b, shape_b, strides_b = _matrix_operand(bdata)
-        edge_c, outer_array_c, _, strides_c = _matrix_operand(cdata)
+        edge_a, desc_a, shape_a, strides_a = _matrix_operand(adata)
+        edge_b, desc_b, shape_b, strides_b = _matrix_operand(bdata)
+        edge_c, desc_c, _, strides_c = _matrix_operand(cdata)
 
-        dtype_a = outer_array_a.dtype
-        dtype_b = outer_array_b.dtype
-        dtype_c = outer_array_c.dtype
-
-        if node.transA:
-            trans_shape_a = list(reversed(shape_a))
-        else:
-            trans_shape_a = shape_a
-
-        if node.transB:
-            trans_shape_b = list(reversed(shape_b))
-        else:
-            trans_shape_b = shape_b
-
-        if len(trans_shape_a) != 2 or len(trans_shape_b) != 2:
+        if len(shape_a) != 2 or len(shape_b) != 2:
             raise SyntaxError("Matrix sizes must match")
-        res = equal(trans_shape_a[1], trans_shape_b[0])
+        M, K = reversed(shape_a) if node.transA else shape_a
+        K_b, N = reversed(shape_b) if node.transB else shape_b
+        res = equal(K, K_b)
         if res is None:
-            warnings.warn(
-                f"First matrix columns {trans_shape_a[1]} may not match second matrix rows {trans_shape_b[0]}",
-                UserWarning,
-            )
+            warnings.warn(f"First matrix columns {K} may not match second matrix rows {K_b}", UserWarning)
         elif not res:
             raise SyntaxError("Matrix sizes must match")
-        M, K, N = trans_shape_a[0], trans_shape_a[1], trans_shape_b[1]
         shape_c = (M, N)
 
-        window_a, strides_a, index_a = _operand_window(edge_a, outer_array_a, shape_a, strides_a)
-        window_b, strides_b, index_b = _operand_window(edge_b, outer_array_b, shape_b, strides_b)
-        window_c, strides_c, index_c = _operand_window(edge_c, outer_array_c, shape_c, strides_c)
-        sdfg.add_array("_a", window_a, dtype_a, strides=strides_a, storage=outer_array_a.storage)
-        sdfg.add_array("_b", window_b, dtype_b, strides=strides_b, storage=outer_array_b.storage)
-        sdfg.add_array("_c", window_c, dtype_c, strides=strides_c, storage=outer_array_c.storage)
+        window_a, strides_a, index_a = _operand_window(edge_a, desc_a, shape_a, strides_a)
+        window_b, strides_b, index_b = _operand_window(edge_b, desc_b, shape_b, strides_b)
+        window_c, strides_c, index_c = _operand_window(edge_c, desc_c, shape_c, strides_c)
+        sdfg.add_array("_a", window_a, desc_a.dtype, strides=strides_a, storage=desc_a.storage)
+        sdfg.add_array("_b", window_b, desc_b.dtype, strides=strides_b, storage=desc_b.storage)
+        sdfg.add_array("_c", window_c, desc_c.dtype, strides=strides_c, storage=desc_c.storage)
 
-        ranges = {f"__i{i}": f"0:{s}" for i, s in enumerate([M, N, K])}
+        ranges = {"__i0": f"0:{M}", "__i1": f"0:{N}", "__i2": f"0:{K}"}
         a = dace.Memlet.simple("_a", index_a("__i2", "__i0") if node.transA else index_a("__i0", "__i2"))
         b = dace.Memlet.simple("_b", index_b("__i1", "__i2") if node.transB else index_b("__i2", "__i1"))
-        c = index_c("__i0", "__i1")
-        if needs_fp32_product(dtype_a, dtype_b, dtype_c):
-            return fp32_product(node, sdfg, ranges, a, b, "_c", c)
+        c_indices = index_c("__i0", "__i1")
+        if blas_helpers.needs_fp32_product(desc_a.dtype, desc_b.dtype, desc_c.dtype):
+            return blas_helpers.fp32_product(node, sdfg, ranges, a, b, "_c", c_indices)
 
         if equal_valued(1, node.alpha):
             mul_program = "__out = __a * __b"
         else:
-            mul_program = f"__out = {_cast_to_dtype_str(node.alpha, dtype_a.type)} * __a * __b"
+            mul_program = f"__out = {_cast_to_dtype_str(node.alpha, desc_a.dtype.type)} * __a * __b"
 
         if equal_valued(1, node.beta):
             state = sdfg.add_state(node.label + "_state")
@@ -155,11 +137,11 @@ class ExpandGemmPure(ExpandTransformation):
             pass
         else:
             # Beta map
-            add_program = f"__y = ({_cast_to_dtype_str(node.beta, dtype_a.type)} * __c)"
+            add_program = f"__y = ({_cast_to_dtype_str(node.beta, desc_a.dtype.type)} * __c)"
 
             # manually broadcasting C to [M, N]
             if list(shape_c) == [M, N]:
-                memlet_idx = index_c("__i0", "__i1")
+                memlet_idx = c_indices
             elif list(shape_c) == [1, N]:
                 memlet_idx = "0, __i1"
             elif list(shape_c) == [M, 1]:
@@ -176,7 +158,7 @@ class ExpandGemmPure(ExpandTransformation):
                     "__c": dace.Memlet.simple("_c", memlet_idx),
                 },
                 add_program,
-                {"__y": dace.Memlet.simple("_c", index_c("__i0", "__i1"))},
+                {"__y": dace.Memlet.simple("_c", c_indices)},
                 external_edges=True,
             )
 
@@ -186,7 +168,7 @@ class ExpandGemmPure(ExpandTransformation):
             ranges,
             {"__a": a, "__b": b},
             mul_program,
-            {"__out": dace.Memlet.simple("_c", c, wcr_str="lambda x, y: x + y")},
+            {"__out": dace.Memlet.simple("_c", c_indices, wcr_str="lambda x, y: x + y")},
             external_edges=True,
         )
 
