@@ -644,16 +644,16 @@ def Identity(input, output):
 class PureCast(ONNXForward):
     @staticmethod
     def forward_can_be_applied(node: onnx_op.ONNXOp, state: SDFGState, sdfg: SDFG) -> bool:
-
         try:
             target_type = converters.onnx_tensor_type_to_typeclass(node.to)
         except ValueError:
             return False
 
-        if target_type != out_desc_with_name(node, state, sdfg, "output").dtype:
+        output_desc = out_desc_with_name(node, state, sdfg, "output")
+        if output_desc.dtype != target_type:
             return False
 
-        # Plain assignment cannot honor Cast-19's saturate attribute across FP8 backends.
+        # Assignment cannot honor Cast-19's saturate flag across backends, but an FP8 copy needs no conversion.
         if target_type in (dace.float8_e4m3fn, dace.float8_e5m2):
             return in_desc_with_name(node, state, sdfg, "input").dtype == target_type
         return True
