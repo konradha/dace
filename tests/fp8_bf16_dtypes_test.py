@@ -15,13 +15,18 @@ import pytest
 
 import dace
 from dace import dtypes
-from dace.frontend.python.parser import DaceProgram
+from dace.frontend.python import parser
 
 # (typeclass, ml_dtypes scalar, byte width, ctype string, raw-view numpy dtype)
 LOWP = [
     (dace.bfloat16, ml_dtypes.bfloat16, 2, "dace::bfloat16", np.uint16),
     (dace.float8_e4m3fn, ml_dtypes.float8_e4m3fn, 1, "dace::float8_e4m3fn", np.uint8),
     (dace.float8_e5m2, ml_dtypes.float8_e5m2, 1, "dace::float8_e5m2", np.uint8),
+]
+
+# FP8 supports device copies, but only bfloat16 has device arithmetic.
+ARITHMETIC_CASES = [(tc, scalar, "cpu") for tc, scalar, *_ in LOWP] + [
+    pytest.param(dace.bfloat16, ml_dtypes.bfloat16, "gpu", marks=pytest.mark.gpu),
 ]
 
 # A spread that hits normals, subnormals, sign, and the overflow edges of each format.
@@ -106,31 +111,30 @@ def test_numpy_roundtrip_and_compute(tc, scalar, nbytes, ctype, raw):
     np.testing.assert_array_equal(out.view(raw), expected.view(raw))
 
 
-ARITHMETIC_CASES = [(tc, scalar, "cpu") for tc, scalar, *_ in LOWP] + [
-    pytest.param(dace.bfloat16, ml_dtypes.bfloat16, "gpu", marks=pytest.mark.gpu),
-]
-
-
-def _check_arithmetic(program: DaceProgram, a: np.ndarray, b: np.ndarray, target: str) -> None:
-    """Check inferred types before simplification, then compare every result with NumPy on the same inputs."""
+def _check_arithmetic(program: parser.DaceProgram, a: np.ndarray, b: np.ndarray, target: str) -> None:
+    """Check inferred types before simplification and compare the compiled results bit for bit with NumPy."""
     expected = program.f(a, b)
     sdfg = program.to_sdfg(simplify=False)
     sdfg.name = f"{sdfg.name}_{a.dtype.name}_{target}"
+
+    # Simplification can remove a transient that was incorrectly promoted to float32.
     for name, desc in sdfg.arrays.items():
         if desc.transient:
-            assert desc.dtype.as_numpy_dtype() in (a.dtype, np.dtype(np.bool_)), name
+            assert desc.dtype.as_numpy_dtype() in (a.dtype, np.bool_), name
     for i, ref in enumerate(expected):
-        dtype = np.dtype(np.bool_) if ref.dtype == np.bool_ else a.dtype
-        assert sdfg.arrays[f"__return_{i}"].dtype.as_numpy_dtype() == dtype, i
+        name = f"__return_{i}"
+        dtype = np.bool_ if ref.dtype == np.bool_ else a.dtype
+        assert sdfg.arrays[name].dtype.as_numpy_dtype() == dtype, name
 
     sdfg.simplify()
     if target == "gpu":
         sdfg.apply_gpu_transformations()
     results = sdfg(a=a, b=b)
     for i, (actual, ref) in enumerate(zip(results, expected, strict=True)):
-        assert actual.dtype == ref.dtype, i
-        # Compare bits so a zero with the wrong sign cannot pass.
-        np.testing.assert_array_equal(actual.view(np.uint8), ref.view(np.uint8), err_msg=f"result {i}")
+        result = f"{sdfg.name} result {i}"
+        assert actual.dtype == ref.dtype, result
+        # Comparing values would miss the sign of a zero quotient or remainder.
+        np.testing.assert_array_equal(actual.view(np.uint8), ref.view(np.uint8), err_msg=result)
 
 
 @pytest.mark.parametrize("tc,scalar,target", ARITHMETIC_CASES)
@@ -167,16 +171,15 @@ def test_lowp_arithmetic(tc: dtypes.typeclass, scalar: type, target: str) -> Non
 
 @pytest.mark.parametrize("tc,scalar,target", ARITHMETIC_CASES)
 def test_lowp_divmod(tc: dtypes.typeclass, scalar: type, target: str) -> None:
-    """Floor division and remainder must round independently and follow the divisor's sign for exact remainders."""
+    """Round quotient and remainder independently, including the sign of exact zeros."""
     # In E4M3, 64 // 3 rounds from 21 to 20. Reusing that quotient would give 4 instead of 1 for 64 % 3.
-    dividends = [64, -64, 64, -64, 6, -6, 0.0, -0.0, 1.5, -1.5]
-    divisors = [3, 3, -3, -3, -3, 3, -2, 2, -2, 2]
+    pairs = [(64, 3), (-64, 3), (64, -3), (-64, -3)]
+    # A zero remainder takes the divisor's sign; a zero quotient takes the sign of the division.
+    pairs.extend([(6, -3), (-6, 3), (0.0, -2), (-0.0, 2), (1.5, -2), (-1.5, 2)])
     if tc is not dace.float8_e4m3fn:
         # A quotient too large to represent exactly even in bf16, and 1 // -inf == -1, not floor(-0.0).
-        dividends.extend([1024, 1])
-        divisors.extend([3, -np.inf])
-    a = np.array(dividends, dtype=scalar)
-    b = np.array(divisors, dtype=scalar)
+        pairs.extend([(1024, 3), (1, -np.inf)])
+    a, b = (np.array(values, dtype=scalar) for values in zip(*pairs))
 
     @dace.program
     def division(a: tc[a.size], b: tc[b.size]):
@@ -263,8 +266,9 @@ if __name__ == "__main__":
         test_typeclass_registered(*args)
         test_descriptor_serialization_roundtrip(*args)
         test_numpy_roundtrip_and_compute(*args)
-        test_lowp_arithmetic(args[0], args[1], "cpu")
-        test_lowp_divmod(args[0], args[1], "cpu")
+        tc, scalar, *_ = args
+        test_lowp_arithmetic(tc, scalar, "cpu")
+        test_lowp_divmod(tc, scalar, "cpu")
     test_sdfg_serialization_roundtrip()
     test_openmp_reduction_bf16()
     print("fp8/bf16 dtype tests passed")
