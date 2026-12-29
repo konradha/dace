@@ -161,15 +161,15 @@ def test_aliased_write(reference: bool) -> None:
     _reject(sdfg, "a")
 
 
-@pytest.mark.parametrize("assignment", [False, True])
-def test_interstate_read(assignment: bool) -> None:
+@pytest.mark.parametrize(
+    "edge",
+    [dace.InterstateEdge(condition="a[0] > 0"), dace.InterstateEdge(assignments={"s": "a[1]"})],
+    ids=["condition", "assignment"],
+)
+def test_interstate_read(edge: dace.InterstateEdge) -> None:
     """Reads in conditions and assignment expressions have no dataflow edge to cast."""
     sdfg = _mapped_square()
     sdfg.add_symbol("s", dace.float32)
-    if assignment:
-        edge = dace.InterstateEdge(assignments={"s": "a[1]"})
-    else:
-        edge = dace.InterstateEdge(condition="a[0] > 0")
     sdfg.add_edge(sdfg.start_state, sdfg.add_state(), edge)
     _reject(sdfg, "a")
 
@@ -224,19 +224,4 @@ def test_unsupported_fanout_leaf() -> None:
 
 
 if __name__ == "__main__":
-    for target in (dace.float16, dace.bfloat16):
-        test_widen_before_arithmetic(target)
-    test_default_storage()
-    for name in ("missing", "out"):
-        test_rejected_batch_is_atomic(name)
-    for source in (dace.int32, dace.complex64, dace.float16, dace.bfloat16):
-        test_invalid_source_type(source)
-    for target in (dace.float32, dace.float8_e4m3fn, dace.int16):
-        test_invalid_target_type(target)
-    test_later_wcr_write()
-    for flag in (False, True):
-        test_aliased_write(flag)
-        test_interstate_read(flag)
-        test_nested_access(flag)
-    test_unsupported_fanout_leaf()
-    test_narrow_before_gpu_transform()
+    raise SystemExit(pytest.main([__file__]))
