@@ -113,10 +113,15 @@ def _array_array_where(
         )
         return out_operand
 
+    def input_memlet(name, index):
+        return Memlet.from_array(name, sdfg.arrays[name]) if singleton else Memlet.simple(name, index)
+
     branches = []
-    for arr, operand, connector, cast in (
-        (left_arr, left_operand, "__in1", left_cast),
-        (right_arr, right_operand, "__in2", right_cast),
+    inputs = {"__incond": input_memlet(cond_operand, cond_idx)}
+    input_nodes = {}
+    for arr, operand, connector, cast, index, given in (
+        (left_arr, left_operand, "__in1", left_cast, left_idx, left_operand_node),
+        (right_arr, right_operand, "__in2", right_cast, right_idx, right_operand_node),
     ):
         if arr is None:
             # A bare floating literal would promote the C++ conditional to double.
@@ -124,41 +129,25 @@ def _array_array_where(
             cast = cast or cast_str(restype)
         else:
             expr = connector
+            inputs[connector] = input_memlet(operand, index)
+            if given is not None:
+                input_nodes[operand] = given
         branches.append(f"{cast}({expr})" if cast else expr)
     code = f"__out = {branches[0]} if __incond else {branches[1]}"
 
     if singleton:
-        tasklet = state.add_tasklet("_where_", {"__incond"}, {"__out"}, code)
-        cond = state.add_read(cond_operand)
+        tasklet = state.add_tasklet("_where_", inputs.keys(), {"__out"}, code)
         out = state.add_write(out_operand)
         if generated_nodes is not None:
-            generated_nodes.update((tasklet, cond, out))
-        state.add_edge(cond, None, tasklet, "__incond", Memlet.from_array(cond_operand, cond_arr))
-        for connector, operand, arr, given in (
-            ("__in1", left_operand, left_arr, left_operand_node),
-            ("__in2", right_operand, right_arr, right_operand_node),
-        ):
-            if arr is None:
-                continue
-            tasklet.add_in_connector(connector)
-            src = given or state.add_read(operand)
-            if generated_nodes is not None and given is None:
+            generated_nodes.update((tasklet, out))
+        for connector, memlet in inputs.items():
+            name = memlet.data
+            src = input_nodes.get(name) or state.add_read(name)
+            if generated_nodes is not None and name not in input_nodes:
                 generated_nodes.add(src)
-            state.add_edge(src, None, tasklet, connector, Memlet.from_array(operand, arr))
+            state.add_edge(src, None, tasklet, connector, memlet)
         state.add_edge(tasklet, "__out", out, None, Memlet.from_array(out_operand, out_arr))
     else:
-        inputs = {}
-        inputs["__incond"] = Memlet.simple(cond_operand, cond_idx)
-        if left_arr:
-            inputs["__in1"] = Memlet.simple(left_operand, left_idx)
-        if right_arr:
-            inputs["__in2"] = Memlet.simple(right_operand, right_idx)
-
-        input_nodes = {}
-        if left_operand_node:
-            input_nodes[left_operand] = left_operand_node
-        if right_operand_node:
-            input_nodes[right_operand] = right_operand_node
         tasklet, me, mx = state.add_mapped_tasklet(
             "_where_",
             all_idx_dict,
@@ -169,14 +158,9 @@ def _array_array_where(
             input_nodes=input_nodes,
         )
         if generated_nodes is not None:
-            generated_nodes.add(tasklet)
-            generated_nodes.add(me)
-            for ie in state.in_edges(me):
-                if ie.src is not left_operand_node and ie.src is not right_operand_node:
-                    generated_nodes.add(ie.src)
-            generated_nodes.add(mx)
-            for oe in state.out_edges(mx):
-                generated_nodes.add(oe.dst)
+            generated_nodes.update((tasklet, me, mx))
+            generated_nodes.update(e.src for e in state.in_edges(me) if e.src not in input_nodes.values())
+            generated_nodes.update(e.dst for e in state.out_edges(mx))
 
     return out_operand
 

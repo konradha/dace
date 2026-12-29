@@ -2,6 +2,7 @@
 import ast
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import infer_types, type_inference
@@ -69,7 +70,7 @@ def test_numpy_where_strong_float64_scalar() -> None:
         return np.where(A > 0, A, fallback)
 
     A = np.linspace(-2, 2, N, dtype=np.float32)
-    fallback = np.float64(1 + 2**-40)
+    fallback = np.nextafter(np.float64(1), np.float64(2))
     sdfg = strong_scalar.to_sdfg(simplify=False)
     assert sdfg.arrays["__return"].dtype == dace.float64
     np.testing.assert_array_equal(sdfg(A=A, fallback=fallback), strong_scalar.f(A, fallback), strict=True)
@@ -153,11 +154,4 @@ def test_numpy_where_with_a_condition_wider_than_the_operands():
 
 
 if __name__ == "__main__":
-    test_numpy_where()
-    test_numpy_where_and_select_weak_scalars()
-    test_numpy_where_strong_float64_scalar()
-    test_numpy_select()
-    test_numpy_where_uses_the_merge_library_node()
-    test_numpy_where_partial_broadcast()
-    test_numpy_where_cast_stays_a_tasklet()
-    test_numpy_where_with_a_condition_wider_than_the_operands()
+    raise SystemExit(pytest.main([__file__]))
