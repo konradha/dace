@@ -260,11 +260,12 @@ and compatibility with other codes:
         * Example: :pycode:`dace.pointer(dace.opaque('MPI_Request'))`
 
 
-BF16 and FP8 arrays
+BF16 and FP8 Arrays
 ~~~~~~~~~~~~~~~~~~~
 
-Use ``dace.bfloat16`` (BF16), ``dace.float8_e4m3fn`` (FP8 E4M3FN), or ``dace.float8_e5m2`` (FP8 E5M2)
-in type hints. For NumPy input and output arrays, use the matching dtype from ``ml_dtypes``:
+You can annotate BF16 arrays with :pycode:`dace.bfloat16` and FP8 arrays with :pycode:`dace.float8_e4m3fn`
+or :pycode:`dace.float8_e5m2`. For NumPy input and output arrays, use the dtype of the same name from
+``ml_dtypes``. For example:
 
 .. code-block:: python
 
@@ -276,18 +277,21 @@ in type hints. For NumPy input and output arrays, use the matching dtype from ``
     def add_one(a: dace.float8_e4m3fn[4], b: dace.float8_e4m3fn[4]):
         b[:] = a + 1
 
-    a = np.array([0, 1, -1, 0.5], dtype=ml_dtypes.float8_e4m3fn)
+    a = np.array([0, 1, 0.5, 32], dtype=ml_dtypes.float8_e4m3fn)
     b = np.empty_like(a)
-    add_one(a, b)  # b contains [1, 2, 0, 1.5] in E4M3FN
+    add_one(a, b)
+    print(b)  # Prints [1 2 1.5 32]
 
-On the CPU, all three formats support elementwise arithmetic, comparisons, ``np.where``, and
-``np.min`` and ``np.max`` reductions. For two matrices of the same low-precision type, ``a @ b``
-returns that type. The ``pure`` BLAS implementation multiplies and accumulates in FP32, then casts
-each result once to the output type. Assigning ``a @ b`` to an FP32 array does not change the
-inferred type of the product.
 
-On the GPU, DaCe supports host-device copies of all three formats and elementwise arithmetic on BF16.
-General elementwise FP8 arithmetic is not supported on the GPU.
+The last element rounds back to 32 because the next larger number in the E4M3FN format is 36.
+
+On the CPU, you can use all three formats for elementwise arithmetic, comparisons, ``np.where``, and
+reductions with ``np.min`` and ``np.max``. On the GPU, you can copy arrays of all three formats between
+the host and the device, but only BF16 supports general elementwise arithmetic.
+
+If ``A`` and ``B`` are matrices of the same BF16 or FP8 type, ``A @ B`` has that type as well. On the CPU,
+the ``pure`` BLAS implementation multiplies and accumulates in FP32, then rounds each entry of the product
+once to the input type. This rounding takes place even if you assign ``A @ B`` to a ``dace.float32`` array.
 
 
 Closure (arguments, fields, and globals)
