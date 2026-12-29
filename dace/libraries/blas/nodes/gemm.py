@@ -301,36 +301,27 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
         if any(t in (dace.float8_e4m3fn, dace.float8_e5m2) for t in types):
             raise TypeError("cuBLAS/hipBLAS Gemm does not support FP8 operands")
 
+        dtype = adesc.dtype.base_type
         acctype = node.compute_type
         if dace.bfloat16 in types:
-            # BF16 has no typed GEMM routine. GemmEx takes the scales in the compute type, not the storage type.
-            if (
-                adesc.dtype != dace.bfloat16
-                or bdesc.dtype != dace.bfloat16
-                or cdesc.dtype
-                not in (
-                    dace.bfloat16,
-                    dace.float32,
-                )
-            ):
+            bf16_inputs = adesc.dtype == bdesc.dtype == dace.bfloat16
+            if not bf16_inputs or cdesc.dtype not in (dace.bfloat16, dace.float32):
                 raise TypeError("BF16 Gemm requires BF16 A and B and BF16 or FP32 C")
             if "_c" in node.in_connectors and not same_memory(node, state, "_c", "_c"):
                 raise ValueError("BF16 GemmEx updates C in place: input and output C must be the same subset")
-            if node.accumulator_type not in (None, dace.float32) or acctype not in (
-                None,
-                "CUBLAS_COMPUTE_32F",
-                "HIPBLAS_COMPUTE_32F",
-            ):
+            fp32_compute = (None, "CUBLAS_COMPUTE_32F", "HIPBLAS_COMPUTE_32F")
+            if node.accumulator_type not in (None, dace.float32) or acctype not in fp32_compute:
                 raise ValueError("BF16 Gemm requires FP32 accumulation and compute type")
             if np.iscomplexobj(node.alpha) or np.iscomplexobj(node.beta):
                 raise TypeError("BF16 Gemm requires real alpha and beta")
+
+            # BF16 requires GemmEx, which takes alpha and beta in the compute type.
             acctype = "CUBLAS_COMPUTE_32F"
-            scale_dtype, cdtype, factort = dace.float32, "float", "Float"
-            func = cls.ex_suffix
-        else:
-            scale_dtype = adesc.dtype.base_type
-            letter, cdtype, factort = cublas_type_metadata(scale_dtype)
-            func = cls.funcname(letter)
+            dtype = dace.float32
+
+        letter, cdtype, factort = cublas_type_metadata(dtype)
+        use_gemmex = acctype is not None or node.accumulator_type is not None or node.algorithm is not None
+        func = cls.ex_suffix if use_gemmex else cls.funcname(letter)
 
         call_prefix = cls.environments[0].handle_setup_code(node)
         call_suffix = ""
@@ -344,19 +335,19 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
         if node.alpha not in constants or node.beta not in constants:
             # Deal with complex input constants
             if isinstance(node.alpha, complex):
-                alpha = f"{scale_dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
+                alpha = f"{dtype.ctype}({node.alpha.real}, {node.alpha.imag})"
             else:
-                alpha = f"{scale_dtype.ctype}({node.alpha})"
+                alpha = f"{dtype.ctype}({node.alpha})"
             if isinstance(node.beta, complex):
-                beta = f"{scale_dtype.ctype}({node.beta.real}, {node.beta.imag})"
+                beta = f"{dtype.ctype}({node.beta.real}, {node.beta.imag})"
             else:
-                beta = f"{scale_dtype.ctype}({node.beta})"
+                beta = f"{dtype.ctype}({node.beta})"
 
             # Set pointer mode to host
             call_prefix += f"""{cls.check_error}(
             {cls.set_pointer_mode}(__dace_{cls.backend}blas_handle, {cls.pointer_host}));
-            {scale_dtype.ctype} __alpha = {alpha};
-            {scale_dtype.ctype} __beta = {beta};
+            {dtype.ctype} __alpha = {alpha};
+            {dtype.ctype} __beta = {beta};
             """
             call_suffix += f"""{cls.check_error}(
             {cls.set_pointer_mode}(__dace_{cls.backend}blas_handle, {cls.pointer_device}));"""
@@ -368,12 +359,10 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
 
         # Set up options for code formatting
         opt = _get_codegen_gemm_opts(node, state, sdfg, adesc, bdesc, cdesc, alpha, beta, cdtype, func)
-        opt["arr_prefix"] = arr_prefix = ""
-        if needs_copy:
-            opt["arr_prefix"] = arr_prefix = "_conn"
+        opt["arr_prefix"] = arr_prefix = "_conn" if needs_copy else ""
 
         # Matrix multiplication
-        if acctype is None and node.accumulator_type is None and node.algorithm is None:
+        if not use_gemmex:
             opt["backend"] = cls.backend
             opt["backend_op_ta"] = cls.backend_op(opt["ta"])
             opt["backend_op_tb"] = cls.backend_op(opt["tb"])
@@ -389,7 +378,7 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
                 ({dtype}*){arr_prefix}_c, {ldc}));""".format_map(opt)
         else:
             if acctype is None:
-                acc_dtype = node.accumulator_type if node.accumulator_type is not None else scale_dtype
+                acc_dtype = node.accumulator_type if node.accumulator_type is not None else dtype
                 acctype = f"{cls.backend.upper()}BLAS_COMPUTE_{to_cublas_computetype(acc_dtype)}"
 
             algorithm = f"{cls.backend.upper()}BLAS_GEMM_DEFAULT_TENSOR_OP"
@@ -397,7 +386,7 @@ class ExpandGemmGPUBLAS(ExpandTransformation):
                 algorithm = node.algorithm
 
             call = f"""
-            {cls.check_error}({cls.backend}blas{cls.ex_suffix}(__dace_{cls.backend}blas_handle,
+            {cls.check_error}({cls.backend}blas{func}(__dace_{cls.backend}blas_handle,
                 {cls.backend_op(opt["ta"])},
                 {cls.backend_op(opt["tb"])},
                 {opt["M"]}, {opt["N"]}, {opt["K"]},
