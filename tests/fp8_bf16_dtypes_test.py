@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import dace
+import dace.libraries.standard as std
 from dace import dtypes
 
 # (typeclass, ml_dtypes scalar, byte width, ctype string, raw-view numpy dtype)
@@ -22,6 +23,7 @@ LOWP = [
     (dace.float8_e4m3fn, ml_dtypes.float8_e4m3fn, 1, "dace::float8_e4m3fn", np.uint8),
     (dace.float8_e5m2, ml_dtypes.float8_e5m2, 1, "dace::float8_e5m2", np.uint8),
 ]
+LOWP_TYPES = [tc for tc, *_ in LOWP]
 
 # A spread that hits normals, subnormals, sign, and the overflow edges of each format.
 SAMPLE = np.array([0.0, 1.0, -1.0, 0.5, -2.0, math.pi, 0.001, 255.0, 448.0, 480.0, 57344.0, -1e9], dtype=np.float32)
@@ -141,7 +143,6 @@ def test_openmp_reduction_bf16():
     # Forces the OpenMP Reduce expansion, which emits `reduction(+: out)` over dace::bfloat16 and so
     # needs the `declare reduction` the runtime header provides. N <= 256 keeps a bf16 sum of ones
     # exact under any thread split, so the result is asserted with zero tolerance.
-    from dace.libraries.standard.nodes.reduce import Reduce
 
     N = 128
 
@@ -150,7 +151,7 @@ def test_openmp_reduction_bf16():
         r[0] = np.sum(a)
 
     sdfg = red.to_sdfg(simplify=True)
-    reduces = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, Reduce)]
+    reduces = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, std.Reduce)]
     assert reduces, "expected a Reduce node to force the OpenMP expansion"
     for n in reduces:
         n.implementation = "OpenMP"
@@ -161,7 +162,7 @@ def test_openmp_reduction_bf16():
     assert float(r[0]) == float(N)
 
 
-@pytest.mark.parametrize("tc", [tc for tc, *_ in LOWP])
+@pytest.mark.parametrize("tc", LOWP_TYPES)
 def test_lowp_finite_bounds(tc: dtypes.typeclass) -> None:
     """Check finite bounds independently of the identities used for reductions."""
     info = ml_dtypes.finfo(tc.type)
@@ -169,38 +170,35 @@ def test_lowp_finite_bounds(tc: dtypes.typeclass) -> None:
     assert float(dtypes.max_value(tc)) == float(info.max)
 
 
-@pytest.mark.parametrize("tc", [tc for tc, *_ in LOWP])
+@pytest.mark.parametrize("tc", LOWP_TYPES)
 @pytest.mark.parametrize("force_openmp", [False, True], ids=["default", "OpenMP"])
 def test_lowp_extrema_reductions(tc: dtypes.typeclass, force_openmp: bool) -> None:
     """Compare compiled CPU min and max with NumPy for each low-precision format."""
-    from dace.libraries.standard.nodes.reduce import Reduce
-
+    # A zero initializer would skew the minimum of positive inputs or the maximum of negative ones.
     positive = np.array([3, 5, 0.5, 2, 8, 1, 4, 6], dtype=tc.type)
-    N = positive.size
+    cases = [positive, -positive]
+    if tc is not dace.float8_e4m3fn:
+        # Only uniform infinities expose a finite seed for min(+inf) or max(-inf).
+        cases.extend([np.full_like(positive, np.inf), np.full_like(positive, -np.inf)])
 
     @dace.program
-    def extrema(a: tc[N], lo: tc[1], hi: tc[1]):
+    def extrema(a: tc[positive.size], lo: tc[1], hi: tc[1]):
         lo[0] = np.min(a)
         hi[0] = np.max(a)
 
     sdfg = extrema.to_sdfg(simplify=True)
     sdfg.name = f"extrema_{tc.to_string()}_{'openmp' if force_openmp else 'default'}"
     if force_openmp:
-        reduces = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, Reduce)]
+        reduces = [n for state in sdfg.states() for n in state.nodes() if isinstance(n, std.Reduce)]
         assert len(reduces) == 2, "expected both min and max to use Reduce nodes"
         for node in reduces:
             node.implementation = "OpenMP"
     compiled = sdfg.compile()
 
-    cases = [positive, -positive]
-    if tc is not dace.float8_e4m3fn:
-        # Only uniform infinities expose a finite seed for min(+inf) or max(-inf).
-        cases.extend([np.full_like(positive, np.inf), np.full_like(positive, -np.inf)])
-
+    lo = np.zeros(1, dtype=tc.type)
+    hi = np.zeros(1, dtype=tc.type)
     for a in cases:
         expected_min, expected_max = np.min(a), np.max(a)
-        lo = np.zeros(1, dtype=tc.type)
-        hi = np.zeros(1, dtype=tc.type)
         compiled(a=a, lo=lo, hi=hi)
         assert float(lo[0]) == float(expected_min)
         assert float(hi[0]) == float(expected_max)
@@ -230,7 +228,7 @@ if __name__ == "__main__":
         test_numpy_roundtrip_and_compute(*args)
     test_sdfg_serialization_roundtrip()
     test_openmp_reduction_bf16()
-    for tc, *_ in LOWP:
+    for tc in LOWP_TYPES:
         test_lowp_finite_bounds(tc)
         test_lowp_extrema_reductions(tc, force_openmp=False)
         test_lowp_extrema_reductions(tc, force_openmp=True)

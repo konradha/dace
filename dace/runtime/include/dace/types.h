@@ -393,28 +393,29 @@ namespace dace {
 #if !defined(__CUDACC__) && !defined(__HIPCC__)
 // std::numeric_limits for the low-precision structs; unspecialized, max()/lowest()/infinity() are
 // all T() (zero), silently breaking a min/max reduction seeded from them.
-#define DACE_LP_LIMITS(TYPE, DIG, DIG10, MD10, MINEXP, MINEXP10, MAXEXP, MAXEXP10, IEC, HINF, MAXV, MINV, EPSV, DENV) \
-    template <>                                                                                                       \
-    struct numeric_limits<::dace::TYPE> {                                                                             \
-        static constexpr bool is_specialized = true, is_signed = true, is_integer = false;                            \
-        static constexpr bool is_exact = false, has_infinity = HINF, has_quiet_NaN = true;                            \
-        static constexpr bool has_signaling_NaN = false, is_bounded = true, is_modulo = false;                        \
-        static constexpr bool is_iec559 = IEC, traps = false, tinyness_before = false;                                \
-        static constexpr int radix = 2, digits = DIG, digits10 = DIG10, max_digits10 = MD10;                          \
-        static constexpr int min_exponent = MINEXP, min_exponent10 = MINEXP10;                                        \
-        static constexpr int max_exponent = MAXEXP, max_exponent10 = MAXEXP10;                                        \
-        static constexpr float_round_style round_style = round_to_nearest;                                            \
-        static constexpr ::dace::TYPE min() noexcept { return ::dace::TYPE(MINV); }                                   \
-        static constexpr ::dace::TYPE max() noexcept { return ::dace::TYPE(MAXV); }                                   \
-        static constexpr ::dace::TYPE lowest() noexcept { return ::dace::TYPE(-(MAXV)); }                             \
-        static constexpr ::dace::TYPE epsilon() noexcept { return ::dace::TYPE(EPSV); }                               \
-        static constexpr ::dace::TYPE round_error() noexcept { return ::dace::TYPE(0.5f); }                           \
-        static constexpr ::dace::TYPE denorm_min() noexcept { return ::dace::TYPE(DENV); }                            \
-        static constexpr ::dace::TYPE quiet_NaN() noexcept { return ::dace::TYPE(__builtin_nanf("")); }               \
-        static constexpr ::dace::TYPE signaling_NaN() noexcept { return ::dace::TYPE(__builtin_nanf("")); }           \
-        static constexpr ::dace::TYPE infinity() noexcept {                                                           \
-            return ::dace::TYPE(has_infinity ? __builtin_huge_valf() : 0.0f);                                         \
-        }                                                                                                             \
+#define DACE_LP_LIMITS(TYPE, DIGITS, DIG10, MAXDIG10, MINEXP, MINEXP10, MAXEXP, MAXEXP10, IEC, HAS_INF, MAXV, MINV, \
+                       EPSV, DENV)                                                                                  \
+    template <>                                                                                                     \
+    struct numeric_limits<::dace::TYPE> {                                                                           \
+        static constexpr bool is_specialized = true, is_signed = true, is_integer = false;                          \
+        static constexpr bool is_exact = false, has_infinity = HAS_INF, has_quiet_NaN = true;                       \
+        static constexpr bool has_signaling_NaN = false, is_bounded = true, is_modulo = false;                      \
+        static constexpr bool is_iec559 = IEC, traps = false, tinyness_before = false;                              \
+        static constexpr int radix = 2, digits = DIGITS, digits10 = DIG10, max_digits10 = MAXDIG10;                 \
+        static constexpr int min_exponent = MINEXP, min_exponent10 = MINEXP10;                                      \
+        static constexpr int max_exponent = MAXEXP, max_exponent10 = MAXEXP10;                                      \
+        static constexpr float_round_style round_style = round_to_nearest;                                          \
+        static constexpr ::dace::TYPE min() noexcept { return ::dace::TYPE(MINV); }                                 \
+        static constexpr ::dace::TYPE max() noexcept { return ::dace::TYPE(MAXV); }                                 \
+        static constexpr ::dace::TYPE lowest() noexcept { return ::dace::TYPE(-(MAXV)); }                           \
+        static constexpr ::dace::TYPE epsilon() noexcept { return ::dace::TYPE(EPSV); }                             \
+        static constexpr ::dace::TYPE round_error() noexcept { return ::dace::TYPE(0.5f); }                         \
+        static constexpr ::dace::TYPE denorm_min() noexcept { return ::dace::TYPE(DENV); }                          \
+        static constexpr ::dace::TYPE quiet_NaN() noexcept { return ::dace::TYPE(__builtin_nanf("")); }             \
+        static constexpr ::dace::TYPE signaling_NaN() noexcept { return ::dace::TYPE(__builtin_nanf("")); }         \
+        static constexpr ::dace::TYPE infinity() noexcept {                                                         \
+            return ::dace::TYPE(has_infinity ? __builtin_huge_valf() : 0.0f);                                       \
+        }                                                                                                           \
     }
 namespace std {
     DACE_LP_LIMITS(half, 11, 3, 5, -13, -4, 16, 4, true, true, 6.5504e+4, 6.103515625e-05, 9.765625e-04,
@@ -452,7 +453,8 @@ static_assert(std::numeric_limits<dace::float8_e5m2>::has_infinity &&
 
 // OpenMP has no built-in reduction over a class type; declare the float set (no bitwise ops)
 // for each. '-' combines with '+=' (initial - sum), matching OpenMP's '-' reduction for float.
-// Seed each private accumulator with infinity unless the format is finite-only.
+// For min/max, seed private accumulators with +/-infinity. E4M3FN converts infinity to NaN,
+// so use its finite extrema instead.
 #ifdef _OPENMP
 namespace dace {
 #define DACE_LP_OMP_RED(T, LIMIT)                                                                          \
