@@ -47,47 +47,50 @@ class ExpandBlockScaledMatMulPure(ExpandTransformation):
         node.validate(parent_sdfg, parent_state, implementation="pure")
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         fmt = FORMATS[node.preset]
-        output = sdfg.arrays["_c"]
+        a, b, output = (sdfg.arrays[name] for name in ("_a", "_b", "_c"))
         m, n = output.shape
         blocks = sdfg.arrays["_a_scale"].shape[1]
-        alpha, inputs = blas_helpers.scale_term(node, "alpha", node.alpha)
-        if not inputs:
+        alpha, alpha_inputs = blas_helpers.scale_term(node, "alpha", node.alpha)
+        if not alpha_inputs:
             alpha = sym2cpp(node.alpha)
 
-        codes = []
-        scales = []
-        for name, row in (("_a", "__m"), ("_b", "__n")):
-            scale = name + "_scale"
-            elements = sdfg.arrays[name]
-            inputs["_" + name] = Memlet(f"{name}[{row}, 0:{elements.shape[1]}]")
-            inputs["_" + scale] = Memlet(f"{scale}[{row}, 0:{blocks}]")
-            byte = _byte_at(elements, "_" + name, f"__k / {fmt.packing}")
-            codes.append(code_expr(node.preset, byte, "__k", node.fp4_low_nibble_first))
-            scales.append(_byte_at(sdfg.arrays[scale], "_" + scale, "__j"))
+        index = f"__k / {fmt.packing}"
+        code_a = code_expr(node.preset, _byte_at(a, "__a", index), "__k", node.fp4_low_nibble_first)
+        code_b = code_expr(node.preset, _byte_at(b, "__b", index), "__k", node.fp4_low_nibble_first)
+        sa = _byte_at(sdfg.arrays["_a_scale"], "__a_scale", "__j")
+        sb = _byte_at(sdfg.arrays["_b_scale"], "__b_scale", "__j")
 
         tables = cpp_table("__decode", decode_table(node.preset))
         if node.preset == "nvfp4":
             tables += "\n" + cpp_table("__scale", scale_table(node.preset))
             scaled = "(__scale[__sa] * __scale[__sb]) * __block"
         else:
-            # Multiplying the two E8M0 values first can overflow even for a representable scaled block.
+            # Add the E8M0 exponents (each biased by 127). Multiplying the scales first can overflow.
             scaled = "(__sa == 255 || __sb == 255) ? NAN : std::ldexp(__block, __sa + __sb - 254)"
+
+        # Map only over output elements: a WCR along K could reorder either FP32 sum.
         code = f"""{tables}
 float __sum = 0.0f;
 for (int64_t __j = 0; __j < {sym2cpp(blocks)}; ++__j) {{
     float __block = 0.0f;
     for (int __i = 0; __i < {fmt.block_size}; ++__i) {{
         const int64_t __k = __j * {fmt.block_size} + __i;
-        __block += __decode[{codes[0]}] * __decode[{codes[1]}];
+        __block += __decode[{code_a}] * __decode[{code_b}];
     }}
-    const int __sa = {scales[0]}, __sb = {scales[1]};
+    const int __sa = {sa}, __sb = {sb};
     __sum += {scaled};
 }}
 __out = static_cast<{output.dtype.ctype}>(static_cast<float>({alpha}) * __sum);"""
         sdfg.add_state().add_mapped_tasklet(
             "block_dot",
             {"__m": f"0:{m}", "__n": f"0:{n}"},
-            inputs,
+            {
+                "__a": Memlet(f"_a[__m, 0:{a.shape[1]}]"),
+                "__a_scale": Memlet(f"_a_scale[__m, 0:{blocks}]"),
+                "__b": Memlet(f"_b[__n, 0:{b.shape[1]}]"),
+                "__b_scale": Memlet(f"_b_scale[__n, 0:{blocks}]"),
+                **alpha_inputs,
+            },
             code,
             {"__out": Memlet("_c[__m, __n]")},
             language=dtypes.Language.CPP,
