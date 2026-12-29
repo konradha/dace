@@ -11,12 +11,14 @@ import numpy as np
 import pytest
 from block_scaled_layout_test import tiled_scales
 from block_scaled_matmul_test import FP8, INPUTS, _product, _wire, make_sdfg
-from block_scaled_reference import PRESETS, check_result, decode, quantize
+from block_scaled_reference import PRESETS, check_result, quantize
 
 import dace
 from dace.codegen.common import get_gpu_backend
 from dace.libraries.blas import BlockScaledMatMul
 from dace.libraries.blas.blas_helpers import connect_scale
+from dace.libraries.blas.block_formats import FORMATS
+from dace.libraries.blas.block_scaled_layout import tiled_shape
 
 GPU = dace.StorageType.GPU_Global
 LT_CALL = "__dace_cublaslt.matmul("
@@ -66,15 +68,18 @@ def test_cuda_codegen(preset: str, implementation: str) -> None:
     assert LT_CALL in code
     assert "CUDA_R_32F" in code
     if preset == "nvfp4":
-        assert "CUDA_R_4F_E2M1" in code and "CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3" in code
+        assert "CUDA_R_4F_E2M1" in code
+        assert "CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3" in code
     else:
-        assert ("CUDA_R_8F_E5M2" if preset == "mxfp8_e5m2" else "CUDA_R_8F_E4M3") in code
+        input_type = "CUDA_R_8F_E5M2" if preset == "mxfp8_e5m2" else "CUDA_R_8F_E4M3"
+        assert input_type in code
         assert "CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0" in code
-    maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
-    # Reversing *both* operands preserves the product. Require the two high-first NVFP4
-    # repacking maps here, in addition to the tiling maps, just as MXFP4/6 need two widenings.
-    assert len(maps) == (2 if preset in FP8 else 4)
-    assert all(node.schedule == dace.ScheduleType.GPU_Device for node in maps)
+
+    # Both scales need tiling. MXFP4/6 also widen both operands, and high-first NVFP4
+    # swaps both operands' nibbles (a permutation invisible in the dot product).
+    schedules = [node.schedule for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
+    maps_per_operand = 1 if preset in FP8 else 2
+    assert schedules == [dace.ScheduleType.GPU_Device] * (2 * maps_per_operand)
 
 
 def test_library_default_and_native_opt_in() -> None:
@@ -87,7 +92,8 @@ def test_library_default_and_native_opt_in() -> None:
         dace.Config.set("library", "blas", "default_implementation", value="cuBLAS")
         _expand_lt(sdfg)
         code = "\n".join(file.clean_code for file in sdfg.generate_code())
-    assert "CUDA_R_4F_E2M1" in code and "CUDA_R_16F" in code
+    assert "CUDA_R_4F_E2M1" in code
+    assert "CUDA_R_16F" in code
     assert "CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0" in code
 
 
@@ -133,7 +139,7 @@ def _operands(
 ) -> tuple[dict[str, np.ndarray], np.float32]:
     """Choose independent nonperiodic block magnitudes on both sides of a rectangular product."""
     rng = np.random.default_rng(seed)
-    block = 16 if preset == "nvfp4" else 32
+    block = FORMATS[preset].block_size
     raw = {}
     alpha = np.float32(1)
     for name, rows in (("a", m), ("b", n)):
@@ -153,11 +159,13 @@ def _with_pure(sdfg: dace.SDFG, resident: bool) -> None:
     node.alpha = connect_scale(sdfg, state, node, "alpha", "alpha")
     pure = BlockScaledMatMul("reference", node.preset, fp4_low_nibble_first=node.fp4_low_nibble_first)
     pure.implementation = "pure"
-    inputs = INPUTS.copy()
     if resident:
+        inputs = {}
         for connector, name in INPUTS.items():
             inputs[connector] = "host_" + name
             sdfg.add_array(inputs[connector], sdfg.arrays[name].shape, dace.uint8)
+    else:
+        inputs = INPUTS
     sdfg.add_array("reference_c", sdfg.arrays["c"].shape, dace.float32)
     _wire(state, pure, inputs, "reference_c")
     pure.alpha = connect_scale(sdfg, state, pure, "alpha", "alpha")
@@ -176,7 +184,7 @@ def _check_error(error: RuntimeError, preset: str, m: int, n: int, k: int) -> No
 def test_lt_product(preset: str, resident: bool) -> None:
     """Exercise both partial tiles and two row tiles by three K tiles, with two alphas per binary."""
     cp = _cuda()
-    block = 16 if preset == "nvfp4" else 32
+    block = FORMATS[preset].block_size
     m, n, k = (144, 176, 12 * block) if resident else (64, 96, 2 * block)
     low_first = resident or preset not in ("mxfp4", "nvfp4")
     dtype = dace.float32
@@ -203,10 +211,7 @@ def test_lt_product(preset: str, resident: bool) -> None:
         args = raw
     c = (cp if resident else np).empty((m, n), dtype=dtype.type)
     pure = np.empty((m, n), np.float32)
-    left = decode(raw["a"], raw["sa"], preset, low_first)
-    right = decode(raw["b"], raw["sb"], preset, low_first)
-    bound = (np.abs(left) @ np.abs(right).T) * (k * 2**-23)
-    for multiplier in (-1.375, 0.875):
+    for run, multiplier in enumerate((-1.375, 0.875)):
         alpha = np.float32(multiplier * factor)
         c.fill(np.nan)
         pure.fill(np.nan)
@@ -217,7 +222,7 @@ def test_lt_product(preset: str, resident: bool) -> None:
         except RuntimeError as error:
             # E5 x E5 is not a documented cuBLASLt combination. A launch, compilation,
             # descriptor or resource failure is NOT an unsupported heuristic result.
-            if preset != "mxfp8_e5m2" or multiplier != -1.375:
+            if preset != "mxfp8_e5m2" or run != 0:
                 raise
             _check_error(error, preset, m, n, k)
             assert re.search(
@@ -226,27 +231,21 @@ def test_lt_product(preset: str, resident: bool) -> None:
             )
             return
         actual = c.get() if resident else c
-        check_result(actual, **raw, preset=preset, alpha=alpha, low_first=low_first)
-        check_result(pure, **raw, preset=preset, alpha=alpha, low_first=low_first)
-        # Both accumulations get the FP32 allowance, but only Lt rounds to the destination type.
-        delta = 2 * abs(float(alpha)) * bound
-        assert np.all((pure - delta).astype(actual.dtype) <= actual)
-        assert np.all(actual <= (pure + delta).astype(actual.dtype))
-
-
-# Padded native buffers: both products have two row tiles and a partial third K tile.
-M, N, K = 144, 176, 320
+        check_result(actual, **raw, preset=preset, alpha=alpha, low_first=low_first, pure=pure)
 
 
 def _parallel_products() -> dace.SDFG:
     """Build two disconnected components sharing a program-state Lt wrapper but no data."""
+    # Each operand ends in a partial row tile and a partial third scale tile.
+    m, n, blocks = 144, 176, 10
+    k = blocks * FORMATS["mxfp8_e4m3"].block_size
     sdfg = dace.SDFG("parallel_native_products")
     state = sdfg.add_state()
-    shapes = {"a": (M, K), "sa": (256, 12), "b": (N, K), "sb": (256, 12)}
+    shapes = {"a": (m, k), "sa": tiled_shape(m, blocks), "b": (n, k), "sb": tiled_shape(n, blocks)}
     for suffix in ("0", "1"):
         for name, shape in shapes.items():
             sdfg.add_array(name + suffix, shape, dace.uint8, storage=GPU)
-        sdfg.add_array("c" + suffix, (M, N), dace.float32, storage=GPU)
+        sdfg.add_array("c" + suffix, (m, n), dace.float32, storage=GPU)
         node = BlockScaledMatMul("product" + suffix, "mxfp8_e4m3", scale_layout="native", alpha=-0.75)
         node.implementation = "cuBLASLt"
         _wire(state, node, {key: name + suffix for key, name in INPUTS.items()}, "c" + suffix)
@@ -261,8 +260,9 @@ def test_native_multistream_codegen() -> None:
         sdfg = _parallel_products()
         assert not any(isinstance(node, dace.nodes.MapEntry) for node, _ in sdfg.all_nodes_recursive())
         code = "\n".join(file.clean_code for file in sdfg.generate_code())
-    streams = re.findall(r"__dace_current_stream\s*=\s*__state->gpu_context->streams\[(\d+)\]", code)
-    assert len(set(streams)) == 2
+    # Check which stream each call uses, independently of how the GPU context is accessed.
+    streams = re.findall(r"\b__dace_current_stream\s*=\s*[^;]*?\bstreams\s*\[\s*(\d+)\s*\]", code)
+    assert len(set(streams)) == 2, streams
 
 
 @pytest.mark.gpu
@@ -272,8 +272,11 @@ def test_parallel_native_and_alignment() -> None:
     with dace.config.temporary_config():
         dace.Config.set("compiler", "cuda", "gpu_stream_scheduler", value="per_component")
         dace.Config.set("compiler", "allow_view_arguments", value=True)
-        compiled = _parallel_products().compile()
-        inputs = [_operands("mxfp8_e4m3", M, N, K, True, seed)[0] for seed in range(2)]
+        sdfg = _parallel_products()
+        m, k = sdfg.arrays["a0"].shape
+        n = sdfg.arrays["b0"].shape[0]
+        compiled = sdfg.compile()
+        inputs = [_operands("mxfp8_e4m3", m, n, k, True, seed)[0] for seed in range(2)]
         args = {}
         for i, raw in enumerate(inputs):
             for name, value in raw.items():
@@ -283,12 +286,12 @@ def test_parallel_native_and_alignment() -> None:
                 view = buf[16:].reshape(value.shape)
                 view.set(value)
                 args[f"{name}{i}"] = view
-            args[f"c{i}"] = cp.empty((M, N), dtype=cp.float32)
+            args[f"c{i}"] = cp.empty((m, n), dtype=cp.float32)
         bad = cp.empty(args["sa0"].size + 1, dtype=cp.uint8)[1:].reshape(args["sa0"].shape)
         cp.cuda.get_current_stream().synchronize()
         with pytest.raises(RuntimeError, match="pointer alignment: status=INVALID_VALUE") as exc:
             compiled(**{**args, "sa0": bad})
-        _check_error(exc.value, "mxfp8_e4m3", M, N, K)
+        _check_error(exc.value, "mxfp8_e4m3", m, n, k)
         for _ in range(3):
             for i in range(2):
                 args[f"c{i}"].fill(cp.nan)

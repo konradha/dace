@@ -43,7 +43,6 @@ class ExpandBlockScaledMatMulPure(ExpandTransformation):
 
     @staticmethod
     def expansion(node: BlockScaledMatMul, parent_state: SDFGState, parent_sdfg: SDFG, **kwargs: Any) -> SDFG:
-        """Expand ``node`` into a map over the output with no reduction transient."""
         node.validate(parent_sdfg, parent_state, implementation="pure")
         sdfg = blas_helpers.connector_sdfg(node, parent_state, parent_sdfg)
         fmt = FORMATS[node.preset]
@@ -181,13 +180,13 @@ class ExpandBlockScaledMatMulWiden(ExpandTransformation):
 
 @library.expansion
 class ExpandBlockScaledMatMulCuBLASLt(ExpandTransformation):
-    """Use cuBLASLt directly or widen the elements exactly before an explicit cuBLASLt product."""
+    """Block-scaled FP8 and FP4 products with cuBLASLt."""
 
     environments = [environments.cuBLASLt]
 
     @staticmethod
     def expansion(node: BlockScaledMatMul, parent_state: SDFGState, parent_sdfg: SDFG, **kwargs: Any) -> SDFG:
-        """Route MXFP6 and, unless native execution is requested, MXFP4 through E4M3."""
+        """Widen MXFP6 and non-native MXFP4 to E4M3 without changing their block scales."""
         if FORMATS[node.preset].bits == 6 or (node.preset == "mxfp4" and not node.native_mxfp4):
             return widen_sdfg(node, parent_state, parent_sdfg, "cuBLASLt")
         node.validate(parent_sdfg, parent_state, implementation="cuBLASLt")

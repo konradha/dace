@@ -97,17 +97,21 @@ the output type. A finite mathematical result alone does not rule out intermedia
 Block-scaled matrix multiplication on CUDA
 -------------------------------------------
 
-Select ``cuBLASLt`` (also ``cuBLAS``) for a block-scaling capable NVIDIA GPU and toolkit. MXFP8 and
-NVFP4 go directly to cuBLASLt. Both MXFP6 presets and MXFP4 use the exact E4M3 widening described
-above, followed by cuBLASLt. To require native MXFP4, set ``native_mxfp4=True``; this requires compute
-capability 10.7 and library support. E5M2 times E5M2 is not a documented cuBLASLt combination. If the
-library cannot run a product, DaCe reports an error instead of changing its precision or implementation.
+Select ``cuBLASLt`` (or its alias ``cuBLAS``) on an NVIDIA GPU with compute capability 10.0 or later
+and CUDA and cuBLAS 12.8 or later. DaCe passes MXFP8 and NVFP4 directly to cuBLASLt. For both MXFP6
+presets and MXFP4, DaCe first widens the operands to E4M3 as described above. To use native MXFP4
+instead, set ``native_mxfp4=True``. This requires compute capability 10.7 and cuBLAS 13.11 or later.
 
-Keep ``alpha`` on the host. DaCe stages host matrices on the GPU and copies a host result back; use
-``GPU_Global`` arrays to avoid these transfers. The device pointers passed to cuBLASLt and the row
-pitches of A, B and C must be 16-byte aligned. With ``scale_layout='plain'``, DaCe packs the scales on
-the GPU. To reuse prepacked scales, set ``scale_layout='native'`` and supply each buffer as a dense
-matrix with R rounded up to 128 and the number of blocks per row rounded up to four. Store 128-by-4
-tiles consecutively in row-major
-tile order, with zeros for padding. Within each tile the byte offset for local row ``r`` and block ``j``
+cuBLASLt does not document support for multiplying two E5M2 matrices. If the library cannot run a
+product, DaCe reports an error instead of changing the precision or implementation.
+
+Keep ``alpha`` on the host. DaCe copies host inputs to the GPU and a host result back. Use
+:class:`~dace.dtypes.StorageType.GPU_Global` arrays to avoid these transfers. The device pointers
+passed to cuBLASLt and the row pitches of A, B and C must be 16-byte aligned.
+
+With ``scale_layout='plain'``, DaCe packs the scales on the GPU. To reuse prepacked scales, set
+``scale_layout='native'``. Round R up to a multiple of 128 and the number of blocks per row up to
+a multiple of four. For example, 129 rows of five scales each require a dense [256, 8] buffer.
+Store the 128-by-4 tiles consecutively in row-major tile order and fill unused positions with zeros.
+Within each tile the byte offset for local row ``r`` and block ``j``
 is ``(r % 32) * 16 + (r // 32) * 4 + j``. This layout is not valid for ``pure``.

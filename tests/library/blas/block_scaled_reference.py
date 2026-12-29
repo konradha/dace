@@ -129,6 +129,21 @@ def decode(codes: np.ndarray, scales: np.ndarray, preset: str, low_first: bool =
     return result
 
 
+def _within_bound(result: np.ndarray, expected: np.ndarray, bound: np.ndarray) -> np.ndarray:
+    """Allow one final rounding of a value in the FP32 error interval."""
+    if result.dtype == np.float32:
+        valid = np.abs(result - expected) <= bound
+        # Permit exact FP32 rounding to subnormals, zero or infinity.
+        rounded = expected.astype(np.float32, copy=False)
+        special = ~np.isfinite(rounded) | (np.abs(rounded) < np.finfo(np.float32).tiny)
+        valid |= special & (result == rounded)
+    else:
+        lower = (expected - bound).astype(result.dtype)
+        upper = (expected + bound).astype(result.dtype)
+        valid = (lower <= result) & (result <= upper)
+    return valid | (np.isnan(expected) & np.isnan(result))
+
+
 def check_result(
     got: np.ndarray,
     a: np.ndarray,
@@ -138,6 +153,8 @@ def check_result(
     preset: str,
     alpha: float = 1,
     low_first: bool = True,
+    *,
+    pure: np.ndarray | None = None,
 ) -> None:
     """Check every output against the FP64 product of the quantized operands.
 
@@ -149,11 +166,14 @@ def check_result(
     :param preset: One of :data:`PRESETS`.
     :param alpha: Product multiplier, rounded to FP32 as in the node.
     :param low_first: Interpret the low nibble as the even FP4 element.
+    :param pure: Optional FP32 CPU result to check against both FP64 and the vendor result.
     :raises AssertionError: If any entry exceeds its own accumulation and rounding allowance.
     """
     m, n = a.shape[0], b.shape[0]
     assert got.shape == (m, n)
     assert got.dtype in (np.float32, np.float16, ml_dtypes.bfloat16)
+    if pure is not None:
+        assert pure.shape == got.shape and pure.dtype == np.float32
     multiplier = float(np.float32(alpha))
     k = sa.shape[1] * (16 if preset == "nvfp4" else 32)
     # Bound accumulation error by K times FP32 epsilon times the sum of absolute products.
@@ -167,7 +187,7 @@ def check_result(
         abs_left = np.abs(left)
         for j in _rows(n, panel_width):
             right = decode(b[j], sb[j], preset, low_first)
-            actual = got[i, j].astype(np.float64)
+            actual = got[i, j]
             with np.errstate(invalid="ignore", over="ignore"):
                 expected = left @ right.T
                 expected *= multiplier
@@ -175,23 +195,17 @@ def check_result(
                 bound = abs_left @ right.T
                 bound *= error_scale
                 bound[~np.isfinite(expected)] = 0
-                if got.dtype == np.float32:
-                    valid = np.abs(actual - expected) <= bound
-                    # Also allow exact FP32 rounding outside the normal range.
-                    # Cancellation can still give a nonzero bound at expected=0.
-                    rounded = expected.astype(np.float32)
-                    special = ~np.isfinite(rounded) | (np.abs(rounded) < np.finfo(np.float32).tiny)
-                    valid |= special & (actual == rounded)
-                else:
-                    # One monotone rounding of any FP32 result in the permitted
-                    # interval, including subnormal spacing and overflow at its ends.
-                    lower = (expected - bound).astype(got.dtype).astype(np.float64)
-                    upper = (expected + bound).astype(got.dtype).astype(np.float64)
-                    valid = (lower <= actual) & (actual <= upper)
-                valid |= np.isnan(expected) & np.isnan(actual)
+                valid = _within_bound(actual, expected, bound)
+                if pure is not None:
+                    # Each accumulation gets its own allowance; only the vendor rounds again.
+                    reference = pure[i, j]
+                    valid &= _within_bound(reference, expected, bound)
+                    valid &= (reference - 2 * bound).astype(actual.dtype) <= actual
+                    valid &= actual <= (reference + 2 * bound).astype(actual.dtype)
             if not valid.all():
                 r, c = np.unravel_index(valid.argmin(), valid.shape)
+                comparison = f"pure {reference[r, c]}, " if pure is not None else ""
                 raise AssertionError(
-                    f"{preset} at ({i.start + r}, {j.start + c}): got {actual[r, c]}, "
+                    f"{preset} at ({i.start + r}, {j.start + c}): got {actual[r, c]}, {comparison}"
                     f"expected {expected[r, c]} with FP32 allowance {bound[r, c]} before {got.dtype} rounding"
                 )

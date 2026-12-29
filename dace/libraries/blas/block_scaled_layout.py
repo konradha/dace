@@ -34,12 +34,13 @@ def tile_scales(sdfg: SDFG, state: SDFGState, source: str, target: str) -> None:
     height, pitch = tiled_shape(rows, blocks)
     sdfg.add_transient(target, [height, pitch], dtypes.uint8, storage=scales.storage, alignment=16)
 
-    # Each strip of 128 physical rows stores consecutive 512-byte tiles. Within a tile, the axes
-    # from slowest to fastest are row modulo 32, group of 32 rows, and block modulo 4.
+    # Walk the padded output so the same map also writes the padding. Each 128-row strip
+    # contains consecutive 512-byte tiles, each indexed by [row % 32, row // 32, block % 4].
     code = f"""const int64_t __pitch = {sym2cpp(pitch)};
 const int64_t __offset = (__i % 128) * __pitch + __j;
-const int64_t __row = (__i / 128) * 128 + (__offset / 4 % 4) * 32 + (__offset / 16 % 32);
-const int64_t __block = (__offset / 512) * 4 + __offset % 4;
+const int64_t __in_tile = __offset % 512;
+const int64_t __row = (__i / 128) * 128 + (__in_tile / 4 % 4) * 32 + __in_tile / 16;
+const int64_t __block = (__offset / 512) * 4 + __in_tile % 4;
 __out = (__row < ({sym2cpp(rows)}) && __block < ({sym2cpp(blocks)}))
     ? reinterpret_cast<const unsigned char *>(__scales)[__row * ({sym2cpp(scales.strides[0])}) + __block]
     : 0;"""
@@ -72,7 +73,7 @@ def swap_nibbles(sdfg: SDFG, state: SDFGState, source: str, target: str) -> None
         "swap_nibbles_" + source,
         {"__i": f"0:{rows}", "__j": f"0:{width}"},
         {"__byte": Memlet(f"{source}[__i, __j]")},
-        "__out = ((__byte & 15) << 4) | (__byte >> 4);",
+        "__out = ((__byte & 0x0f) << 4) | (__byte >> 4);",
         {"__out": Memlet(f"{target}[__i, __j]")},
         schedule=_schedule(packed.storage),
         language=dtypes.Language.CPP,
