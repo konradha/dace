@@ -12,6 +12,7 @@ class hipBLASLt:
     cmake_variables = {}
     cmake_includes = []
     cmake_libraries = ["hipblaslt"]
+    # The HIP headers need a platform macro when the host compiler is not hipcc.
     cmake_compile_flags = ["-D__HIP_PLATFORM_AMD__"]
     cmake_link_flags = []
     cmake_files = []
@@ -25,10 +26,10 @@ class hipBLASLt:
 
     @staticmethod
     def handle_setup_code(node: "dace.sdfg.nodes.LibraryNode") -> str:
-        """Reject explicit GPU selection. The runtime binds handles to the current device and stream."""
+        """Reject explicit GPU selection; handles use the current device and stream."""
         return dace.library.reject_gpu_location(node)
 
     @staticmethod
     def is_installed() -> bool:
-        """Check library availability, not algorithm support for a particular device or shape."""
+        """Check for the library, not for a kernel on the current GPU."""
         return hip_dialect.find_rocm_library("hipblaslt") is not None

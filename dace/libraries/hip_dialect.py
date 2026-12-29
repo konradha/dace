@@ -37,7 +37,7 @@ BLAS = {
     **RUNTIME,
 }
 
-#: cuBLASLt to hipBLASLt. Match the FP4 extension before the general CUDA_R_ prefix.
+#: cuBLASLt to hipBLASLt. FP4 takes an ``_EXT`` suffix, so it must precede the ``CUDA_R_`` rule in BLAS.
 BLASLT = {
     "CUDA_R_4F_E2M1": "HIP_R_4F_E2M1_EXT",
     "CUBLASLT_": "HIPBLASLT_",

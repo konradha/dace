@@ -69,14 +69,18 @@ def test_hip_expansion_speaks_hip(node, inputs, outputs, implementation, expecte
 
 
 def test_hipblaslt_dialect() -> None:
-    """Translate Lt calls, scale modes and the FP4 extension alongside ordinary BLAS and data-type names."""
-    code = """cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-__state->__dace_cublaslt.matmul(CUDA_R_4F_E2M1, CUDA_R_8F_E4M3, CUDA_R_8F_E5M2, CUDA_R_16BF);"""
-    expected = """hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F);
-hipblasLtMatmulMatrixScale_t mode = HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-__state->__dace_hipblaslt.matmul(HIP_R_4F_E2M1_EXT, HIP_R_8F_E4M3, HIP_R_8F_E5M2, HIP_R_16BF);"""
-    assert hip_dialect.to_hip(code, hip_dialect.BLASLT) == expected
+    """Lt shares the BLAS and runtime names, except that only FP4 takes the HIP extension suffix."""
+    cuda = (
+        "cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);\n"
+        "cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;\n"
+        "__state->__dace_cublaslt.matmul(CUDA_R_4F_E2M1, CUDA_R_8F_E4M3, CUDA_R_8F_E5M2, CUDA_R_16BF);"
+    )
+    hip = (
+        "hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F);\n"
+        "hipblasLtMatmulMatrixScale_t mode = HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;\n"
+        "__state->__dace_hipblaslt.matmul(HIP_R_4F_E2M1_EXT, HIP_R_8F_E4M3, HIP_R_8F_E5M2, HIP_R_16BF);"
+    )
+    assert hip_dialect.to_hip(cuda, hip_dialect.BLASLT) == hip
 
 
 def test_rocblas_is_hipblas():
@@ -87,7 +91,4 @@ def test_rocblas_is_hipblas():
 
 
 if __name__ == "__main__":
-    for case in CASES:
-        test_hip_expansion_speaks_hip(*case)
-    test_hipblaslt_dialect()
-    test_rocblas_is_hipblas()
+    raise SystemExit(pytest.main([__file__]))
