@@ -165,18 +165,11 @@ ONNX_DTYPES_TO_DACE_TYPE_CLASS = {
     "complex128": dt.complex128,
 }
 
-# Older ONNX versions lack some of these enums (FP8 was added in 1.14).
-ONNX_DTYPES_TO_DACE_TYPE_CLASS.update(
-    {
-        name: dtype
-        for name, dtype in (
-            ("bfloat16", dt.bfloat16),
-            ("float8e4m3fn", dt.float8_e4m3fn),
-            ("float8e5m2", dt.float8_e5m2),
-        )
-        if hasattr(onnx.TensorProto.DataType, name.upper())
-    }
-)
+# Older ONNX releases can still import models using the formats they know.
+if hasattr(onnx.TensorProto, "BFLOAT16"):
+    ONNX_DTYPES_TO_DACE_TYPE_CLASS["bfloat16"] = dt.bfloat16
+if hasattr(onnx.TensorProto, "FLOAT8E4M3FN"):  # ONNX 1.14 added both FP8 formats.
+    ONNX_DTYPES_TO_DACE_TYPE_CLASS.update(float8e4m3fn=dt.float8_e4m3fn, float8e5m2=dt.float8_e5m2)
 
 
 @functools.cache
